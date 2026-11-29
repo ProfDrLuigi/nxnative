@@ -124,7 +124,7 @@ From the same Kakariko save, walk into Hyrule Field and continue towards Castle 
   - up when the load fits and the level above was never measured, fitted when last measured, or was measured more than 600 frames ago (about 10 s at 60 fps, 20 s at 30).
 
   Nothing is decided until a level has held 8 frames, since the load is read a few frames late. The 8 frames in a row keep a single slow frame, or the first frames at a new size, from rejecting a level that fits. An earlier version stepped down on 2 frames over and stopped at level 2 after one burst to 90 at level 1. A version that stepped up only when the load, scaled by the next level's pixel ratio, stayed under the threshold sat at the floor too: 70 × 1.3 is over 83. Result (M4 Pro, 2026-11-09, `kokiri-still`, the full library on chain a02f1e0dfdde): from the floor to full size, then mostly at 1536x864. The load there is about 83, the game's own threshold, so a sustained frame over moves it to level 1 (0.70) for about 10 s. 59.9 fps, all 1,800 frames held at one vsync, frame p99 16.89 ms, GPU p50 14.5 ms. Loads by level: 72 at the floor, 75 at level 6, 80 at level 2, 82 at level 1, 83 at full size.
-- Current: the launcher's **Render scale** (`DM_RENDER_SCALE`, 0.5 to 1.0, 1.0 by default) fixes the 3D views at that fraction of the game's own size and holds the dynamic resolution at its top level, as on Breath of the Wild and Tears of the Kingdom, with the game's own upscaler to the output. Two stubs in the view-size update (found by its fingerprint) multiply the scale the game computes and make the frame recompute the sizes whenever `[x20+0xe5c]` differs from the last scaled value; the level stub returns level 0 under a scale below 1.0 ([`patches.py`](patches.py), render scale; [PR #1903](https://github.com/seedds/nxnative/pull/1903)). Measured on an M4 Pro (20-core GPU, 2026-11-09, `kokiri-deck`, docked, two runs each, main `d8b2b64a1`, taken at graphics scale tier 1 where the top 3D size was 1536x864; the engine's own rounding gave 1171x659 at 0.75 and 781x439 at 0.5):
+- Below 1.0: the launcher's **Render scale** (`DM_RENDER_SCALE`, 0.5 to 2.0 in this fork, 1.0 by default) fixes the 3D views at that fraction of the game's own size and holds the dynamic resolution at its top level, as on Breath of the Wild and Tears of the Kingdom, with the game's own upscaler to the output. Two stubs in the view-size update (found by its fingerprint) multiply the scale the game computes and make the frame recompute the sizes whenever `[x20+0xe5c]` differs from the last scaled value; the level stub returns level 0 under a scale below 1.0 ([`patches.py`](patches.py), render scale; [PR #1903](https://github.com/seedds/nxnative/pull/1903)). Measured on an M4 Pro (20-core GPU, 2026-11-09, `kokiri-deck`, docked, two runs each, main `d8b2b64a1`, taken at graphics scale tier 1 where the top 3D size was 1536x864; the engine's own rounding gave 1171x659 at 0.75 and 781x439 at 0.5):
 
   | Render scale | main pass (tier 1) | GPU p50 / p95 | fps | frames over budget |
   |---|---|---|---|---|
@@ -150,6 +150,16 @@ From the same Kakariko save, walk into Hyrule Field and continue towards Castle 
   | `7ef83394`, `b8856126d238` | Dynamic | 33.29 / 33.58 | 16.9 / 18.8 |
 
   Dynamic resolution gave a two-vsync cadence at about 30 fps in both comparisons. The first dynamic-resolution pair recorded zero dropped frames. On `7ef83394`, 11 of 12–13 probes to one vsync failed in each run.
+
+## Render scale above 1.0 (preserved fork feature)
+
+This fork retains the installed app's high-resolution path from [PR #2532](https://github.com/seedds/nxnative/pull/2532), alongside current main's lower-scale view hooks and target-dependent dynamic-resolution controller. With Dynamic resolution off, the original level-0 scale is saved once at state `+0x2a0` and multiplied by the selected render scale. In docked mode, 1.0 leaves the normal 1920×1080 3D views and 2560×1440 output; about 1.333 makes the 3D views 2560×1440. Above that threshold, four additional verified hooks raise the framebuffer and window texture dimensions by 1.5 and the render-target allocation budget and block size by 2.25. The level-0 scale accounts for both of the game's size normalizations: 1.5 requests 2880×1620 3D views and 2.0 requests native 3840×2160.
+
+All four output functions must match before the profile advertises `RENDER_SCALE 2`; otherwise the available range remains the current lower-scale path. Their matcher keys carry a `4k` prefix to distinguish the output allocator's graphics initialization from the newer screen-shape initialization. Scales below 1.0 use the current view hooks only, avoiding multiplication by both the old level hook and the new view hook. The current 30/40/60 fps timing and movie-frame cuts remain in place.
+
+Choose the render scale before starting the game. Changes across the 4K threshold require restarting: the framebuffer, window textures and allocation budget are configured at startup. Native 4K describes docked 16:9 output; handheld mode and taller picture shapes change the requested dimensions. Dynamic resolution may reduce the 3D size when enabled.
+
+Validation for this integration: the original installed v131072 build ID `e0f3ccfaf50065ae4ea01eb5aeb13b1a` and every replacement site's original instruction bytes were checked before regenerating its game cuts. `dm/tools/tests/test_ocarina_drs.py` executes the combined ARM64 controller and view stubs, covering lower scales, the 1440p/4K level values, repeated high-scale changes, DRS thresholds, register preservation and missing-hook capability gating. These tests pass on the build Mac with deployment target 26.6; they do not establish frame rates or replace gameplay checks at each resolution.
 
 ## Memory
 
@@ -271,6 +281,10 @@ The PR author compiled 160 mesh prewarm descriptors per target on `g13s`, `g13d`
 
 A matched Mac rebuild on the same toolchain compiled all 500 native mesh keys and the 1,000 companion keys selected by the builder on both chains (`26e1a5f38264` and `5468682c3cdf`). The only MSL differences were the expected changes to 44 mesh shaders. Reflection matched after excluding the chain stamp.
 
+## Version 1.0.0
+
+Packed from the base game (v0) with the profile derived from 1.1.1. Its NDSR upscaler writes through images of other formats over the textures its next passes read (an R8 image four times as wide as an RGBA8 texture, then R32UI read as RGB9E5), so the world drew black under the HUD until [uncompressed alias pairs](../../../docs/reference/rendering.md#writes-into-an-uncompressed-alias-of-another-format). With them it draws (M4 Pro, macOS 27.2, Kakariko at night).
+
 ## Open
 
 - Root cause confirmed on M4 Pro (2026-11-08): [ignored event waits](../../../docs/reference/nvn-objects.md#gpu-event-waits-order-work-across-queues) let lighting consumers run before their producers. The game issues about 25 waits and 19 signals per frame. All 297 complete traced frames submit queue 5's ambient-cache consumer `9e6b00b050e30801` before queue 1's SH producer `21d9f83e6027c565`, despite the explicit dependency. Queue 1 also waits for the CPU frame-ready event after the CPU clears the lighting buffer. At frame 3872 the consumer ran at 0.686 ms, the clear at 0.966–0.968 ms, and the producer at 1.282 ms; its release followed at 4.467 ms. Exposure writer `1bba09ec4bc8ff67` has another event dependency. The native SDK's flush/invalidate functions are no-ops for these coherent pools.
@@ -320,11 +334,15 @@ Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 
 
 ## Found on this game
 
+- [A copy's Finalize took the texture out of the CPU-write poll](../../../docs/reference/nvn-objects.md#a-copys-finalize-took-the-texture-out-of-the-cpu-write-poll): found by reading the code for [GitHub issue #2975](https://github.com/seedds/nxnative/issues/2975); not shown to be that issue's residency growth, and not run on the game.
 - [A scaler the ring gave up left the residency set at once](../../../docs/reference/rendering.md#a-scaler-the-ring-gave-up-left-the-residency-set-at-once): a possible cause of the GPU address faults with `DM_UPSCALER=metalfx` and dynamic resolution ([GitHub issue #1810](https://github.com/seedds/nxnative/issues/1810)), found by reading the code; not run on the game.
 - [Center and back channels silent on an audio interface](../../../docs/reference/audio.md#center-and-back-channels-silent-on-an-audio-interface): ocarina notes were almost silent on a 22-output interface treated as 5.1 (issue #3263). The fix is in the host, not yet confirmed on that hardware.
 - [An IPA without prewarm files since absent attributes read offset 16](../../../docs/reference/rendering.md#an-ipa-without-prewarm-files-since-absent-attributes-read-offset-16). Resolved: on host `62f65f7` an iPhone 17 Pro build got no prewarm files and its first start compiled 5,832 bases in a 446 s prepare step; with slot 30 at a stride of 32, `metal-tt` built all 13 files for `applegpu_g18p`.
 - [Autoreleased temporaries collect during background pipeline builds](../../../docs/reference/memory.md#autoreleased-temporaries-collect-during-background-pipeline-builds). The audit finding is resolved in the host.
 - [The display link started before fullscreen's mode switch](../../../docs/reference/frame-rate.md#the-display-link-started-before-fullscreens-mode-switch): startup silences and rescues on a variable-refresh screen, and repeated fullscreen mode switches / stale variable-refresh flags ([Fullscreen switches the screen to a rate the frame rate divides](../../../docs/reference/frame-rate.md#fullscreen-switches-the-screen-to-a-rate-the-frame-rate-divides)).
+- [ExeFS patches of mods](../../../docs/reference/rewriter.md#exefs-patches-of-mods): Fast Travel's 17,183 pchtxt records and Bunny Hood Speed Boost's IPS32 file for this build; Fast Travel and L3 Sprint Toggle put code in the same padding between functions, so only one of them is applied.
+- [A mod's code that calls an SDK function it does not import](../../../docs/reference/rewriter.md#a-mods-code-that-calls-an-sdk-function-it-does-not-import): Fast Travel mounts the SD card itself (`MountSdCard`, which `main` does not import) for its pictures; that aborted until the host served it (2026-11-21).
+- [Code patches of mods rewritten with the module](../../../docs/reference/rewriter.md#code-patches-of-mods-rewritten-with-the-module): Fast Travel's menu drew some letters as only their top rows (its `blendMask`, `main+0x1dced28`, keeps a glyph's height in `w18`); baked in at the rewrite, every letter draws (2026-11-21).
 - [Upload retirement can block Metal 4 feedback](../../../docs/reference/memory.md#upload-retirement-can-block-metal-4-feedback). NX18 reported a freeze on an iPhone 18 Pro Max after loading a save. A synthetic lock stall reproduced the feedback blockage. The cause of the device freeze remains open.
 - [Going to the background while graphics do not drain](../../../docs/reference/nvn-objects.md#going-to-the-background-while-graphics-do-not-drain): NX18's iPhone 18 Pro Max run froze before the background transition. The host now bounds the transition's graphics wait and starts persistence independently. The cause of the initial freeze and the revised iOS behavior are open.
 
@@ -541,3 +559,39 @@ Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 
 - [8BitDo Ultimate 2 Wireless over Bluetooth has no motion on the Mac](../../../docs/reference/services.md#8bitdo-ultimate-2-wireless-over-bluetooth-has-no-motion-on-the-mac): resolved ([issue #2997](https://github.com/seedds/nxnative/issues/2997)). GameController exposes no `GCMotion` for `2DC8:6012`; `motion_pro_mac.h` now decodes firmware 1.03+'s passive 34-byte input report `0x01` in the shared passive HID model table. Hardware retest of the unified route on the reporter's controller remains open.
 - [The driver wires memory tens of thousands of times a second with residency sets on the queues](../../../docs/reference/frame-rate.md#the-driver-wires-memory-tens-of-thousands-of-times-a-second-with-residency-sets-on-the-queues): resolved by naming the residency sets on each command buffer; the driver's cause is open. 0 of 20 launches in the state on a 16 GB M4 and 0 of 4 on a 16 GB M2, against 10 of 20 and 5 of 5.
 - [Subgroup inputs passed by reference to out-of-line helpers read one lane's value](../../../docs/reference/shaders.md#subgroup-inputs-passed-by-reference-to-out-of-line-helpers-read-one-lanes-value). The scan helpers of the subgroup workaround gave every lane one prefix sum, and the GPU hung or faulted after a save loaded.
+
+### Additional Mac prewarm coverage
+
+The integrated prewarm list includes the compatible rows from [PR #3195](https://github.com/seedds/nxnative/pull/3195) and [PR #2977](https://github.com/seedds/nxnative/pull/2977), deduplicated against main and each other. Shader references were checked against this profile. These are recorded pipeline demands; runtime performance and offline archive generation still require validation in the rebuilt app.
+
+### HDR display support
+
+The integration includes [native Switch 2 HDR](../../../docs/reference/rendering.md#a-switch-2-games-own-hdr-on-a-screen-with-hdr-on) and [auto-HDR](../../../docs/reference/rendering.md#auto-hdr-on-a-screen-with-hdr-on) from [PR #3183](https://github.com/seedds/nxnative/pull/3183), including its [PR #3155](https://github.com/seedds/nxnative/pull/3155) dependency. Local rebuilt-app validation is pending.
+
+### Refreshed Mac launcher
+
+The integration preserves the tested [shared input profiles and live settings](../../../docs/reference/services.md#shared-mac-input-profiles-and-live-settings), including radial dead zone, sensitivity, button mapping and separate app/game versions. The refreshed release retains app version 1.0.3 and game version 1.1.1. Runtime validation is pending the new shader library.
+
+### Mac spatial and float audio refresh
+
+PR [#3062](https://github.com/seedds/nxnative/pull/3062) is integrated with current main's [device-routing and renderer safeguards](../../../docs/reference/audio.md#spatial-audio-integration-with-current-device-routing). Spatial output is optional in the launcher; the selected device decides the available surround path. DeviceSink processing stays float until the device conversion. Runtime listening on the refreshed app remains pending.
+
+### App Metal cache cleanup
+
+PR [#2691](https://github.com/seedds/nxnative/pull/2691) restricts old-cache cleanup to real directories from the startup snapshot, rechecking their type before deletion. Files, symlinks and newly created cache directories are retained. The 12 cache-lifecycle checks pass.
+
+### Mac fullscreen refresh
+
+PR [#2850](https://github.com/seedds/nxnative/pull/2850) [keeps the menu bar and Dock hidden](../../../docs/reference/services.md#mac-menu-bar-over-the-fullscreen-game) in native fullscreen. PR [#2979](https://github.com/seedds/nxnative/pull/2979) adds an optional fullscreen-around-the-notch mode and follows display docking changes. Current main's screen-settle guard is retained and cleared when the borderless panel enters. The live Settings window handles all three display modes. The 56 notch-follow state checks pass; interactive display-mode checks remain pending.
+
+### Live frame-rate choice
+
+PR [#2837](https://github.com/seedds/nxnative/pull/2837) adds the Performance menu's live frame-rate choice. This integration retains current main's 40 fps tick ABI and display checks: 40 is selectable only with a FRAME_STEP_120 state page, and the existing 120 fps engine-limiter behavior is unchanged. The loader's live target reports 40 accurately. Frame-step (183), NVN (534), loader, HID and symbol tests pass; interactive menu use remains pending.
+
+### Live upscaler choices
+
+PR [#2838](https://github.com/seedds/nxnative/pull/2838) adds live switching of presentation scaling and the game's named upscaler replacements. The Performance menu combines these choices with the existing live frame-rate menu. The settings window uses the same validated presentation setter. GPU crop and upscaler tests pass with Metal validation enabled, starting with both the game's own upscaler and MetalFX.
+
+### Presented-frame counter
+
+PR [#2839](https://github.com/seedds/nxnative/pull/2839) adds an optional Mac FPS counter based on drawable presentation callbacks, excluding discarded frames. The Performance menu retains live frame-rate and upscaler choices alongside the counter toggle. Its 12 timing/counting tests pass. The Metal HUD remains enabled for local runtime validation.

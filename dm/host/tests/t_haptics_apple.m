@@ -72,11 +72,11 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 @interface TestPlayer : NSObject
 @property BOOL loopEnabled, isMuted;
 @property int starts, stops;
-@property NSMutableArray<NSNumber *> *levels;
+@property NSMutableArray<NSNumber *> *levels, *sharpness;
 @property BOOL failStart, failSend, raiseSend;   // raiseSend: the engine stopped under the player, as Core Haptics reports it, by raising
 @end
 @implementation TestPlayer
-- (instancetype)init { if ((self = [super init])) _levels = [NSMutableArray new]; return self; }
+- (instancetype)init { if ((self = [super init])) { _levels = [NSMutableArray new]; _sharpness = [NSMutableArray new]; } return self; }
 - (BOOL)startAtTime:(NSTimeInterval)t error:(NSError **)e { (void)t; (void)e; self.starts++; return !self.failStart; }
 - (BOOL)stopAtTime:(NSTimeInterval)t error:(NSError **)e { (void)t; (void)e; self.stops++; return YES; }
 - (BOOL)sendParameters:(NSArray<CHHapticDynamicParameter *> *)p atTime:(NSTimeInterval)t error:(NSError **)e {
@@ -84,6 +84,7 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
     if (self.raiseSend) [NSException raise:@"com.apple.CoreHaptics" format:@"-[CHHapticEngine checkEngineRunning:]: self.running"];
     if (self.failSend) return NO;
     for (CHHapticDynamicParameter *v in p) if ([v.parameterID isEqual:CHHapticDynamicParameterIDHapticIntensityControl]) [self.levels addObject:@(v.value)];
+    for (CHHapticDynamicParameter *v in p) if ([v.parameterID isEqual:CHHapticDynamicParameterIDHapticSharpnessControl]) [self.sharpness addObject:@(v.value)];
     return YES;
 }
 @end
@@ -365,6 +366,16 @@ static void t_joycon_lifetime(NSSet *localities, GCHapticsLocality left, GCHapti
 }
 static int made;   // engines the test factories made
 int main(void) { @autoreleasepool {
+    // Launcher defaults are exported explicitly. -1 must keep the game's frequencies, not force soft haptics.
+    setenv("DM_RUMBLE_HOLD", "0", 1); setenv("DM_RUMBLE_CURVE", "1", 1); setenv("DM_RUMBLE_SHARPNESS", "-1", 1);
+    controller_rumble_settings();
+    assert(rumble_hold == 0 && rumble_curve == 1 && rumble_sharp == -1);
+    setenv("DM_RUMBLE_HOLD", "70", 1); setenv("DM_RUMBLE_CURVE", "0.5", 1); setenv("DM_RUMBLE_SHARPNESS", "0.5", 1);
+    controller_rumble_settings();
+    assert(fabs(rumble_hold - 0.07) < 1e-7 && rumble_curve == 0.5f && rumble_sharp == 0.5f);
+    unsetenv("DM_RUMBLE_HOLD"); unsetenv("DM_RUMBLE_CURVE"); unsetenv("DM_RUMBLE_SHARPNESS");
+    controller_rumble_settings();
+    assert(rumble_hold == 0 && rumble_curve == 1 && rumble_sharp == -1);
     queue = dispatch_queue_create("test.rumble", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(queue, &queue, &queue, NULL);
     timers = [NSMutableArray new];
@@ -562,6 +573,74 @@ int main(void) { @autoreleasepool {
     assert(fabsf(cut.haptics.engines.lastObject.testPlayer.levels.lastObject.floatValue - 0.5f) < 1e-6f);
     send_pair(0, 0); drain();
     rumble_min = 0;
+    // DM_RUMBLE_CURVE: a controller level is raised to the power (0.09 ^ 0.5 = 0.3), lifting quiet effects; a level of 0 or 1 stays
+    rumble_curve = 0.5f;
+    TestController *curved = [TestController new]; curved.haptics = [TestHaptics new];
+    dm_haptics_apple_controller(0, (id)curved); drain();
+    send_pair(0.09f, 0); drain();
+    assert(fabsf(curved.haptics.engines.lastObject.testPlayer.levels.lastObject.floatValue - 0.3f) < 1e-5f);
+    send_pair(1, 0); drain();
+    assert(fabsf(curved.haptics.engines.lastObject.testPlayer.levels.lastObject.floatValue - 1) < 1e-6f);
+    float gameSharpness = curved.haptics.engines.lastObject.testPlayer.sharpness.lastObject.floatValue;
+    rumble_sharp = 1; send_pair(0.11f, 0); drain();
+    assert(fabsf(curved.haptics.engines.lastObject.testPlayer.sharpness.lastObject.floatValue - 0.5f) < 1e-6f);   // Core Haptics adds this to its 0.5 base
+    rumble_sharp = -1; send_pair(0.12f, 0); drain();
+    assert(fabsf(curved.haptics.engines.lastObject.testPlayer.sharpness.lastObject.floatValue - gameSharpness) < 1e-6f);
+    send_pair(0, 0); drain();
+    rumble_curve = 1;
+    // DM_RUMBLE_HOLD: a peak is held at least that long (70 ms): a silence or a quieter level inside it keeps the peak, the game's current level follows at its end,
+    // a louder one replaces it and holds from its own start
+    rumble_hold = 0.07;
+    TestController *held = [TestController new]; held.haptics = [TestHaptics new];
+    dm_haptics_apple_controller(0, (id)held); drain();
+    #define HELD_LEVEL (held.haptics.engines.lastObject.testPlayer.levels.lastObject.floatValue)
+    send_pair(0.2f, 0); drain();
+    assert(fabsf(HELD_LEVEL - 0.2f) < 1e-6f);
+    send_pair(0, 0); drain();   // the game's 60 ms effect is over: the motor goes on
+    assert(fabsf(HELD_LEVEL - 0.2f) < 1e-6f);
+    advance(0.05); send_pair(0.1f, 0); drain();   // quieter, still inside the hold
+    assert(fabsf(HELD_LEVEL - 0.2f) < 1e-6f);
+    advance(0.03);   // the hold ends: the game's latest level, 0.1
+    assert(fabsf(HELD_LEVEL - 0.1f) < 1e-6f);
+    send_pair(0, 0); drain();   // no hold left: silence is silence
+    assert(HELD_LEVEL == 0);
+    send_pair(0.2f, 0); drain(); advance(0.05); send_pair(0.4f, 0); drain();   // louder inside the hold: replaces it
+    assert(fabsf(HELD_LEVEL - 0.4f) < 1e-6f);
+    send_pair(0, 0); drain(); advance(0.05);   // 50 ms after the louder peak's start: still held, the first peak's timer (at 70 ms) changes nothing
+    assert(fabsf(HELD_LEVEL - 0.4f) < 1e-6f);
+    advance(0.03);
+    assert(HELD_LEVEL == 0);
+    // An effect that ends for another reason (the engine stopped, a reset) takes its hold with it: the timer must not bring the level back
+    send_pair(0.2f, 0); drain(); send_pair(0, 0); drain();
+    [channels[0].firstObject stop]; drain();
+    NSUInteger sent = held.haptics.engines.lastObject.testPlayer.levels.count;
+    advance(0.1);
+    assert(held.haptics.engines.lastObject.testPlayer.levels.count == sent);
+    send_pair(0, 0); drain();
+    // Losing application focus stops the held peak immediately and invalidates its delayed update.
+    send_pair(0.3f, 0); drain(); send_pair(0, 0); drain();
+    DmRumbleChannel *heldChannel = channels[0].firstObject;
+    TestPlayer *heldPlayer = held.haptics.engines.lastObject.testPlayer;
+    int heldStops = heldPlayer.stops;
+    suspend(DM_HAPTICS_INACTIVE, YES); drain();
+    assert(heldChannel.holdUntil == 0 && heldChannel.held.intensity == 0 && heldChannel.wanted.intensity == 0);
+    assert(heldPlayer.stops > heldStops);
+    sent = heldPlayer.levels.count; int heldStarts = heldPlayer.starts;
+    advance(0.2);
+    assert(heldPlayer.levels.count == sent && heldPlayer.starts == heldStarts);
+    suspend(DM_HAPTICS_INACTIVE, NO); drain();
+    // An exception bypasses halt(), so that path must invalidate the same hold independently.
+    send_pair(0.2f, 0); drain();
+    heldPlayer = held.haptics.engines.lastObject.testPlayer;
+    heldPlayer.raiseSend = YES; send_pair(0.4f, 0); drain();
+    assert(heldChannel.holdUntil == 0 && heldChannel.held.intensity == 0 && heldChannel.wanted.intensity == 0);
+    assert(heldChannel.engine == nil && heldChannel.pattern == nil);
+    sent = heldPlayer.levels.count; heldStarts = heldPlayer.starts;
+    advance(0.2);
+    assert(heldPlayer.levels.count == sent && heldPlayer.starts == heldStarts);
+    heldPlayer.raiseSend = NO; send_pair(0, 0); drain();
+    #undef HELD_LEVEL
+    rumble_hold = 0;
     // A DualShock 4 goes through its effects report only while a HID device is free; without one it keeps Core Haptics
     registry = [NSMutableArray new];
     TestController *ds = [TestController new]; ds.haptics = [TestHaptics new]; ds.productCategory = GCProductCategoryDualShock4;

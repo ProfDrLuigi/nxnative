@@ -1,14 +1,15 @@
 // Raw HID gamepads that GameController does not list (an 8BitDo in its own mode: a Bluetooth HID gamepad macOS pairs, GitHub issue #637): one device's buttons, hat and axes
 // as HID reports them, turned into Switch buttons and sticks. Pure, so tests/t_pad_hid.c checks it without a controller; pad_hid_mac.h reads the devices.
-// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y). The default map is 8BitDo's D-input numbering (HID button usages 1 A, 2 B, 4 X,
-// 5 Y, 7 / 8 LB / RB, 9 / 10 LT / RT, 11 select, 12 start, 14 / 15 stick clicks, by Xbox labels); DM_HID_MAP=A=2,B=1,… replaces entries, DM_HID_LOG=1 logs each usage pressed.
+// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y), or by their printed labels with DM_PAD_LAYOUT=xbox / playstation. The default map
+// is 8BitDo's D-input numbering (HID button usages 1 A, 2 B, 4 X, 5 Y, 7 / 8 LB / RB, 9 / 10 LT / RT, 11 select, 12 start, 14 / 15 stick clicks, by Xbox labels);
+// DM_HID_MAP=A=2,B=1,… replaces entries, DM_HID_LOG=1 logs each usage pressed.
 // Sticks: X / Y left, Z / Rz right (Rx / Ry on a device without Z); analog triggers (Brake / Accelerator) press ZL / ZR past half.
 // Nintendo's report descriptor (a Pro Controller clone of another vendor, such as a PowerA NANO, GitHub PR #989) is told by its reports, not its name or vendor (pad_hid_nin_bit):
 // a pad that declares the console's protocol is driven by it (pad_hid_mac.h: the handshake into report 0x30, read as pad_pro.h reads a Pro Controller); its simple report 0x3F,
 // which such a pad sends until then or when it does not answer, has its own button numbering (pad_hid_nin_map) and carries the sticks raw (pad_hid_raw_axis).
 // Steam Link's virtual Xbox 360 pad, GamePad-N (045e:028e, GitHub issue #2465), delivers Xbox button usages and six Generic Desktop axes:
 // X / Y left stick, Rx / Ry right stick, Z / Rz the two triggers (pad_hid_axis_for). Select that layout only for the matching ID and axes.
-// HORI's Taiko Drum for Switch (0f0d:00f0, PR #3061) reports buttons in the console's order (pad_hid_taiko_map).
+// HORI's Taiko Drum for Switch (0f0d:00f0, PR #3061) and PDP's Wired Fight Pad Pro for Switch (0e6f:0185, GitHub issue #3290) report buttons in the console's order (pad_hid_taiko_map).
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -58,6 +59,7 @@ static enum pad_hid_layout pad_hid_layout_for(int nin, int vid, int pid, const u
     if (vid == 0x045e && pid == 0x028e && has[PH_X] && has[PH_Y] && has[PH_RX] && has[PH_RY] &&
         has[PH_Z] && has[PH_RZ] && !has[PH_BRAKE] && !has[PH_ACCEL]) return PAD_HID_X360;
     if (vid == 0x0f0d && pid == 0x00f0) return PAD_HID_TAIKO;   // the PS4-mode HORI Fighting Stick Alpha also declares 14 button usages
+    if (vid == 0x0e6f && pid == 0x0185) return PAD_HID_TAIKO;   // the PDP pad's reporter measured 1 Y, 2 B, 3 A, 4 X, 5 L, 6 R (#3290); matched by its ID alone, as other PDP pads differ
     return PAD_HID_DEFAULT;
 }
 
@@ -70,7 +72,8 @@ static inline int pad_dupes_want(int n, int listed, int read, int due) { return 
 // usages 1 B, 2 A, 3 Y, 4 X, 5 / 6 L / R, 7 / 8 ZL / ZR, 9 minus, 10 plus, 11 / 12 stick clicks, 13 Home, 14 Capture.
 static void pad_hid_init(pad_hid *h, const char *map, enum pad_hid_layout layout) {
     static const uint8_t default_map[16] = {2, 1, 5, 4, 14, 15, 7, 8, 9, 10, 12, 11};
-    const uint8_t *button_map = default_map;
+    static const uint8_t labels_map[16] = {1, 2, 4, 5, 14, 15, 7, 8, 9, 10, 12, 11};
+    const uint8_t *button_map = dm_pad_labels_mode() ? labels_map : default_map;
     switch (layout) {
     case PAD_HID_NINTENDO: button_map = pad_hid_nin_map; break;
     case PAD_HID_X360: button_map = pad_hid_x360_map; break;
@@ -80,10 +83,13 @@ static void pad_hid_init(pad_hid *h, const char *map, enum pad_hid_layout layout
     memset(h, 0, sizeof *h); h->hat = -1; h->layout = layout;
     memcpy(h->map, button_map, sizeof h->map);
     for (int a = 0; a < PH_AXES; a++) h->axis[a] = a >= PH_BRAKE ? -1 : 0;
-    for (const char *s = map; s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "") {
-        const char *eq = strchr(s, '='), *end = strchr(s, ','); if (!eq || (end && eq > end)) continue;
+    for (const char *s = map, *end; s && *s; s = end ? end + 1 : "") {
+        end = strchr(s, ',');
+        const char *eq = strchr(s, '=');
+        if (!eq || (end && eq > end)) continue;
+        int b = dm_pad_btn_index(s, (size_t)(eq - s));
         int u = atoi(eq + 1);
-        for (int b = 0; b < 16; b++) if ((size_t)(eq - s) == strlen(pad_hid_names[b]) && !strncasecmp(s, pad_hid_names[b], eq - s) && u >= 0 && u <= 32) h->map[b] = (uint8_t)u;
+        if (b >= 0 && u >= 0 && u <= 32) h->map[b] = (uint8_t)u;
     }
 }
 static int pad_hid_axis_of(uint32_t page, uint32_t usage) {   // -1: not a gamepad axis
@@ -135,7 +141,7 @@ static uint64_t pad_hid_nin_buttons(const pad_hid *h, uint64_t buttons, uint8_t 
     if (system & 0x20) usages |= 1u << 13;
     return pad_hid_map_buttons(h, usages) | (buttons & (DM_BTN_LEFT | DM_BTN_UP | DM_BTN_RIGHT | DM_BTN_DOWN));
 }
-static uint64_t pad_hid_buttons(const pad_hid *h) {
+static uint64_t pad_hid_buttons_unmapped(const pad_hid *h) {
     static const uint64_t hat[8] = {DM_BTN_UP, DM_BTN_UP | DM_BTN_RIGHT, DM_BTN_RIGHT, DM_BTN_RIGHT | DM_BTN_DOWN, DM_BTN_DOWN, DM_BTN_DOWN | DM_BTN_LEFT, DM_BTN_LEFT, DM_BTN_LEFT | DM_BTN_UP};
     uint64_t m = pad_hid_map_buttons(h, h->buttons);
     if (h->hat >= 0 && h->hat < 8) m |= hat[h->hat];
@@ -143,6 +149,7 @@ static uint64_t pad_hid_buttons(const pad_hid *h) {
     if (h->has[PH_ACCEL] && h->axis[PH_ACCEL] > 0) m |= DM_BTN_ZR;
     return m;
 }
+static uint64_t pad_hid_buttons(const pad_hid *h) { return dm_pad_remap(pad_hid_buttons_unmapped(h)); }
 static void pad_hid_sticks(const pad_hid *h, int32_t s[4]) {   // lx, ly, rx, ry; HID's Y grows downward, the Switch's upward
     int z = h->has[PH_Z];
     pad_hid_stick(h->axis[PH_X], -h->axis[PH_Y], &s[0], &s[1]);

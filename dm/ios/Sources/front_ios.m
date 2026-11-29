@@ -330,6 +330,12 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
+    // Frame rate: at once in a game the host steps through its state page (loader.c dm_fps_target_live); others take it at the next start, from the settings screen
+    if (!strcmp(env, "DM_FPS_TARGET")) { if (!dm_fps_target_live()) return false; if (value && dm_fps_target_set(atoi(value))) LOG("front end: frame rate %s fps (in-game menu)", value); return true; }
+    // Upscaling in the present and the game's upscaler: at once on a GPU with MetalFX's spatial scaler (nvn_mtl.m dm_present_upscale_set from the next present, dm_upscaler_set from the
+    // next frame, the latter in a game whose shader map names upscaler shaders)
+    if (!strcmp(env, "DM_PRESENT_UPSCALE")) { if (dm_present_upscale_live() < 0) return false; if (value && dm_present_upscale_set(value)) LOG("front end: upscaling %s (in-game menu)", value); return true; }
+    if (!strcmp(env, "DM_UPSCALER")) { if (dm_upscaler_live() < 0) return false; if (value && dm_upscaler_set(value)) LOG("front end: game's upscaler %s (in-game menu)", value); return true; }
     return false;
 }
 @interface DmTVSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -412,6 +418,7 @@ void front_progress(const char *title, long done, long total) {
     });
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
+void front_screen_aspect_auto(void) {}   // the view controller resolves "auto" from the app window before the game starts (viewDidLoad above)
 int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape (nativeBounds is portrait); UIScreen's sizes may be read from any thread
     CGRect b = UIScreen.mainScreen.nativeBounds; int a = (int)b.size.width, c = (int)b.size.height;
     if (a <= 0 || c <= 0) return 0;
@@ -424,10 +431,35 @@ int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape 
 // maximumFramesPerSecond says. Before the game view has a window: the app's own scene (UIScreen.mainScreen is deprecated in iOS 26). 0 until read
 static _Atomic int g_screen_hz;
 int front_screen_max_fps(void) { return atomic_load_explicit(&g_screen_hz, memory_order_relaxed); }
+// Auto-HDR, as on the Mac (front_mac.m hdr_apply; the present lifts the game's SDR highlights, nvn_mtl.m present_hdr_peak, present.metal): on a screen whose HDR range goes above
+// SDR white (potentialEDRHeadroom: an iPhone's or iPad's HDR display, an HDR TV over AirPlay or a cable) the layer takes half floats in extended linear sRGB. Low Power Mode keeps
+// the 8-bit SDR layer (HDR brightness costs battery), as does DM_HDR=0. The headroom follows the brightness (currentEDRHeadroom, read each second while HDR). Not yet tried on
+// a device: built on the Mac's path, where the Dell in HDR mode showed it at 60 fps
+static _Atomic double g_hdr_head;
+double front_hdr_headroom(void) { return g_hdr_head; }
+static _Atomic double g_hdr_pot;   // the screen's HDR range at full brightness (1 on an SDR screen); hle_vi.c tells a game with HDR of its own what it can show
+double front_hdr_potential(void) { return g_hdr_pot; }
+static void hdr_apply(UIScreen *scr) {   // main thread
+    CAMetalLayer *l = g_layer; if (!l || !scr) return;
+    static int want = -1; if (want < 0) { const char *e = getenv("DM_HDR"); want = !(e && !strcmp(e, "0")); }
+    double pot = scr.potentialEDRHeadroom, cur = scr.currentEDRHeadroom;
+    int on = want && pot > 1.05 && !dm_low_power_now(), was = l.pixelFormat == MTLPixelFormatRGBA16Float;
+    if (on != was) {
+        l.wantsExtendedDynamicRangeContent = on;
+        CGColorSpaceRef cs = on ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
+        l.colorspace = cs; if (cs) CGColorSpaceRelease(cs);
+        l.pixelFormat = on ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+        LOG("front end: %s (HDR headroom up to %.2f, now %.2f%s)", on ? "HDR layer, the game's picture lifted into the screen's HDR range" : "SDR layer", pot, cur,
+            !want ? "; DM_HDR=0" : dm_low_power_now() && pot > 1.05 ? "; Low Power Mode" : "");
+        static NSTimer *t; if (on && !t) t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *x) { (void)x; screen_refresh(); }];   // brightness moves the headroom
+    }
+    g_hdr_head = on ? cur : 0; g_hdr_pot = on ? pot : 1;
+}
 static void screen_refresh(void) {
     UIWindowScene *ws = (g_root.game ?: g_root.view).window.windowScene;
     if (!ws) for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
         if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) { ws = (UIWindowScene *)s; break; }
+    if (ws) hdr_apply(ws.screen);
     int hz = ws ? (int)ws.screen.maximumFramesPerSecond : 0, lpm = dm_low_power_now();
     if (hz <= 0) return;   // no screen yet: keep what was read
     if (lpm && hz > 60) hz = 60;

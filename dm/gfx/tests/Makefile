@@ -180,6 +180,8 @@ t_counter_clock: t_counter_clock.m ../../host/hle_os.c ../../host/dm.h $(MTL_T_D
 	clang $(CFLAGS) -fobjc-arc -o $@ t_counter_clock.m ../../host/hle_os.c $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 t_fstep: t_fstep.c ../nvn/nvn_fstep.h
 	clang -O1 -Wall -o $@ t_fstep.c
+t_ndve_picture: t_ndve_picture.c ../nvn/nvn_ndve_picture.h
+	clang -O1 -Wall -o $@ t_ndve_picture.c
 t_thread_rt: t_thread_rt.c ../nvn/nvn_rt.h
 	clang -O1 -Wall -o $@ t_thread_rt.c
 t_link_drain: t_link_drain.c ../nvn/nvn_link_drain.h ../nvn/nvn_link_latch.h
@@ -276,6 +278,9 @@ t_gpu_fault_kinds: t_gpu_fault_kinds.m
 t_bc_alias: t_bc_alias.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_bc_alias.m $(MTL_T_SRC) $(FW)
 check_t_bc_alias: RUN_ENV = MTL_DEBUG_LAYER=1
+t_texel_alias: t_texel_alias.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_texel_alias.m $(MTL_T_SRC) $(FW)
+check_t_texel_alias: RUN_ENV = MTL_DEBUG_LAYER=1
 t_tex_fit_root: t_tex_fit_root.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_tex_fit_root.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_tex_fit_root
@@ -762,6 +767,7 @@ t_mfx_evict: t_mfx_evict.m $(MTL_T_DEP)
 check_t_mfx_evict: t_mfx_evict
 	DM_NVN_ENC_THREAD=0 ./t_mfx_evict
 	DM_NVN_ENC_THREAD=1 ./t_mfx_evict
+# (and the choice changed while the game runs from either start value: DM_UPSCALER=game)
 t_upscaler_mfx: t_upscaler_mfx.m t_mfx_passes.h $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_upscaler_mfx.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_upscaler_mfx
@@ -771,6 +777,7 @@ check_t_upscaler_mfx: t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_DIRECT=0 ./t_upscaler_mfx
+	DM_NVN_ENC_THREAD=1 DM_UPSCALER=game ./t_upscaler_mfx
 	MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
 # NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer; validation stops its Metal 4 scalers, as above)
 t_dlss_mfx: t_dlss_mfx.m t_mfx_passes.h $(MTL_T_DEP)
@@ -1044,3 +1051,13 @@ t_cpuprof: t_cpuprof.m $(MTL_T_DEP)
 check_t_cpuprof: t_cpuprof
 	MTL_DEBUG_LAYER=1 DM_NVN_CPUPROF=1 DM_NVN_ENC_THREAD=0 ./t_cpuprof
 	MTL_DEBUG_LAYER=1 DM_NVN_CPUPROF=1 DM_NVN_ENC_THREAD=1 ./t_cpuprof
+
+# PR #335: optional mip blending through production NVN sampler registration.
+t_trilinear: t_trilinear.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_trilinear.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_trilinear
+check_t_trilinear: t_trilinear
+	MTL_DEBUG_LAYER=1 DM_TRILINEAR=0 DM_NVN_ANISO=0 ./t_trilinear
+	MTL_DEBUG_LAYER=1 DM_TRILINEAR=1 DM_NVN_ANISO=0 ./t_trilinear
+	MTL_DEBUG_LAYER=1 DM_TRILINEAR=0 DM_NVN_ANISO=16 ./t_trilinear
+	MTL_DEBUG_LAYER=1 DM_TRILINEAR=1 DM_NVN_ANISO=16 ./t_trilinear

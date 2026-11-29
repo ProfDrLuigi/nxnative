@@ -32,7 +32,7 @@ The exit code is 0 for a finished build, 1 for a build that stopped on an error 
 
 ## The settings list
 
-A built app carries the settings its game supports, as the iPhone app's settings screen shows them ([Settings](settings.md)): `dm/launcher.json` in the app inside an IPA, `Contents/Resources/dm/launcher.json` in a Mac app. The Mac app's list leaves out the settings only the iPhone app reads (the frame-rate counter, touch feedback). `dm/games/settings.py` writes it from `dm/games/settings.tsv`, whose header describes the rows. Breath of the Wild's Mac list, shortened:
+A built app carries the settings its game supports, as the iPhone app's settings screen shows them ([Settings](settings.md)): `dm/launcher.json` in the app inside an IPA, `Contents/Resources/dm/launcher.json` in a Mac app. The Mac app's list leaves out the settings only the iPhone app reads (touch feedback, the picture fit, the touch controls). `dm/games/settings.py` writes it from `dm/games/settings.tsv`, whose header describes the rows. Breath of the Wild's Mac list, shortened:
 
 ```json
 {"schema": 1, "game": "01007EF00011E000", "settings": [
@@ -49,6 +49,7 @@ A built app carries the settings its game supports, as the iPhone app's settings
 - `base` (optional, render scale only): `{"docked": [w, h], "handheld": [w, h]}`, the 3D views' size that the scale multiplies, so a front end can show 0.75 as 1200√ó675 docked. It comes from the game's profile (`render_base`), and only some games have it.
 - `level` (optional): `basic` marks a setting to show first, for a front end that shows a short list and puts the rest behind a second step. Without it, the front end decides.
 - `needs` (optional): `<VAR>=<value>` makes the row a sub-setting of the row that sets `<VAR>`, drawn only while that row has that value (Rumble strength only while rumble is on). A row naming a variable the list does not have stays drawn.
+- `unit` (optional): `ms` displays a range in milliseconds; absent keeps the percentage.
 - An app without the file has no settings to offer: start it as it is.
 
 **Compatibility.** [launcher.schema.json](launcher.schema.json) describes the file as a JSON Schema, so a front end can check it and generate its types from it. `schema` is 1, and schema 1 grows only by optional fields: a reader ignores fields it does not know, draws sections it does not know, and a field never changes its meaning. A new `kind` would be schema 2, since a reader cannot draw a kind it does not know. A list written before the field existed has no `schema` and is 1. In `settings.tsv`, the optional fields come from the last column, `meta` (`key=value` pairs separated by `;`); a new key is added in `settings.py`'s `META`, here and in the schema together, and `test_launcher_settings.py` fails when the three disagree.
@@ -115,6 +116,13 @@ Cheats are files, not settings: the host (`dm/host/hle_cheats.c`) reads Atmosph√
 - **The iPhone.** The engine is compiled into the iOS host too (without safe mode), with the same folder rule, but the iOS app sets neither `DM_CHEATS` nor `DM_ROOT`, so cheats are off there unless `Documents/env.txt` names a folder with `DM_CHEATS`; even then they write data only, never code (the app's code pages are signed). Giving the iOS app a default, `Documents/cheats`, is the natural next step once a front end wants to manage cheats on a device; it is not in this change.
 - **Carrying a file to another build.** `scripts/cheat_anchor.py` imports a cheat file into a version-independent source and compiles it for any build of the game ([the rewriter reference](reference/rewriter.md#cheats-carried-across-game-updates)). A front end need not know about it: the compiled `<build ID>.txt` is an ordinary cheat file, and its `.meta.tsv` makes the panel richer.
 
+## Mods
+
+A mod replaces some of the game's files (its RomFS); the host reads each file from the first mod folder that has it, then from the game (`DM_ROMFS_OVERLAY`, `hle_fs.c`). A mod may also patch the game's code: the IPS, IPS32 and pchtxt files in its `exefs/` folder are applied once at load, before the game's first instruction, to the module whose build ID they name (`DM_EXEFS_PATCHES`, `hle_exefs.c`). A mod for a DLC replaces files of that DLC's RomFS (`DM_AOC_OVERLAY_<index>`). A game that keeps its files in Monolith's ARH1 archives (Xenoblade Chronicles 2 and 3) gets its mods' files packed into them as the game reads them, from any mod folder of the game, as xc3-file-loader does on a Switch. Mods that add a code module (`exefs/subsdk9` and the like: exlaunch and skyline plugins) are not loaded, and their patches are left out with them.
+
+- **A Mac app** keeps its mods in `~/Library/Application Support/nxnative/<title ID>/mods/<mod name>/`, each with the game's folder tree under `romfs/` (as a Switch SD card's `atmosphere/contents/<title ID>/romfs`), or directly in the mod's folder; its code patches under `exefs/` (`<build ID>.ips`, `*.pchtxt`), and a DLC's files under `aoc/<index>/` (the index is the low 12 bits of the DLC's ID: `contents/0100E95004039001/romfs` is `aoc/1/`). `mods.txt` beside `mods/` names the mods that are on, one folder name per line, the first winning where two mods have the same file; `#` starts a comment. The launcher (`dm/mac/launcher.c`) reads it at every start, with or without the settings window, and logs each mod. A missing `mods.txt` means no mods. A `DM_ROMFS_OVERLAY`, `DM_EXEFS_PATCHES` or `DM_AOC_OVERLAY_<index>` in the launch environment or an `env.txt` wins over the list. The `mods` folder may be a symbolic link to another drive.
+- **A front end** installs a mod by copying its folder there and turns it on by writing `mods.txt`, before the start: the host reads the overlay folders as the game opens files, so a mod changed while the game runs may be read in part.
+
 ## An app that hosts the engine
 
 An app that links the host and the front end's game view into its own process (a launcher holding several games, say) has these hooks in `dm/host/front.h`. nxnative's own apps do not use them, so its tests and regression runs do not cover them. Each one is unset by default, and a hook must be set before the game starts.
@@ -158,3 +166,5 @@ Most commits have none, and commits from before this section have none either. A
 ## What a front end cannot see yet
 
 While a game runs, the host says what happens only in its log, as text meant for people: a controller that connects or goes away, the preparing of shaders before the first frame, a red line. A front end that reads the log to show these would break when a line's wording changes. Events a program can read (one JSON object per line, as the NSP script's) would be the next piece of this interface; until then, treat log lines as diagnostics, not as an interface.
+
+A signed Mac app may also carry a `DMSettingDefaults` dictionary in Info.plist to retain established defaults across engine updates. The launcher validates each value against `DMSettings` and applies it only after environment, env files and saved choices, including when its window is disabled. It never rewrites saved preferences.

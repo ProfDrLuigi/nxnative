@@ -10,6 +10,7 @@ struct Setting: Decodable, Identifiable {
     let base: Base?        // render scale: the 3D views' size at 1.0, docked and handheld, for the size in pixels (the Mac window)
     struct Base: Decodable { let docked, handheld: [Int] }
     let options: [[String]]?   // choice: [value, label]
+    let unit: String?         // range: ms displays milliseconds; absent keeps percentage
     let min, max, step: Double?   // range
     let on, off: String?   // toggle: the values the variable takes (1 / 0 when not given)
     var id: String { env }
@@ -30,9 +31,13 @@ struct Setting: Decodable, Identifiable {
         default: return true
         }
     }
-    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, min, max, step, on, off }
+    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, unit, min, max, step, on, off }
 }
-struct SettingsFile: Decodable { let settings: [Setting] }
+struct SettingsFile: Decodable { let settings: [Setting]; let ui: [String: String]? }   // ui: the window's own strings in the language settings.py was asked for (DM_SETTINGS_LANG)
+
+/// The launcher's own strings, translated when launcher.json carries them (settings.py with DM_SETTINGS_LANG); English otherwise
+var launcherUI: [String: String] = [:]
+func L(_ s: String) -> String { launcherUI[s] ?? s }
 
 // The Frame rate row offers 40 and 120 only where the screen shows 120 Hz: on an iPhone or iPad the host's reading of the game's screen (front_ios.m front_screen_max_fps:
 // 60 on a screen below 120 Hz and in Low Power Mode, where the host holds 30 or 60 anyway, hle_nvn.c fps40_refused / high_cap_tick). The value in use stays listed, so a
@@ -53,6 +58,7 @@ final class LauncherModel: ObservableObject {
     let fromLaunch: Set<String>   // of those, the ones the launch environment set (a front end's launch overrides, Xcode; DM_ENV_LAUNCH_KEYS from launcher.c or main.m)
     let ignoreSaved: Bool   // DM_SAVED_CHOICES=0: start from the defaults, and leave the saved choices as they are
     @Published var values: [String: String] = [:]
+    @Published var now: [String: String] = [:]
 
     private let defaults: UserDefaults
 
@@ -91,6 +97,7 @@ final class LauncherModel: ObservableObject {
     func rows(in section: String, basic: Bool) -> [Setting] { rows(in: section).filter { $0.basic == basic } }
     // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
     func rangeLabel(_ s: Setting, _ v: Double) -> String {
+        if s.unit == "ms" { return "\(Int(v.rounded())) ms" }
         let p = "\(Int((v * 100).rounded())) %"
         guard let b = s.base else { return p }
         let size = (values["DM_OPMODE"] ?? "1") == "0" ? b.handheld : b.docked

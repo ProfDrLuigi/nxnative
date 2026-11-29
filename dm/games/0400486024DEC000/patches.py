@@ -75,6 +75,69 @@ drs_controller = (   # drs_stub.s, assembled with clang; x0 the controller, x16 
     0xb9020e1f, 0xbc2258e0, 0xb8225904, 0x34000182, 0x51000449, 0xb869590a, 0x340000ea, 0x4b0a008a,   # fits: record it; at 0 stay; the level above's record
     0x7109615f, 0x54000088, 0xbc6958e2, 0x1e212040, 0x5400006a, 0x2a0903e0, 0xd65f03c0,               # never, stale or fitting: up one
     0x2a0203e0, 0xd65f03c0)                                                                           # or stay
+output_4k_functions = {
+    '4k output size init': {'size': 0x2fc, 'fingerprints': ['f102ed9f80a4fc711650f4a86d11fe36602ecb330f422af96a4bad212dab5382']},   # main+0x1087b70
+    '4k output size': {'size': 0x554, 'fingerprints': ['c0cab0dbf6f0644635315a356f8fd23a4701515c4ab4775d52191835b1a12e3c']},   # main+0x6502e0
+    '4k window size': {'size': 0x6f0, 'fingerprints': ['db697988f57115f6aa10a89a8b6b765629fc12a5be32a02c196dc2c1329ab095']},   # main+0x346be50
+    '4k graphics init': {'size': 0x858, 'fingerprints': ['83be7b818af92490839ec68669d6ee56d396e6bf4028c4c5a022e403e50d53ac']},   # main+0x36ae9d0
+}
+
+# PR #2532's off-mode tail, combined with the current threshold controller without
+# moving any of its internal branches. It changes only level 0 while DRS is off.
+# Lower render scales return through drs_render_scale_guard and are applied once by
+# the current view-size hooks. Above 1.0 this retains the installed app's native
+# 1440p / 4K path; +0x2a0 is distinct from the lower-scale hooks' +0x290 state.
+drs_scale_tail = (
+    0xf940cc03, 0x91064004, 0xeb04007f, 0x54000260, 0xbd42a201, 0x1e202028, 0x54000061, 0xbc5f8061,
+    0xbd02a201, 0xbd401200, 0x1e202008, 0x5400016d, 0x1e200821, 0x1e2e1002, 0x1e227821,
+    0x1e2d1003, 0x1e230803, 0x1e222060, 0x1e2f1004, 0x1e240863, 0x1e21cc61,
+    0xbc1f8061, 0x2a1f03e0, 0xd65f03c0)
+drs_scaled_controller = drs_controller[:2] + (B(8, len(drs_controller) * 4),) + drs_controller[3:] + drs_scale_tail
+
+# 3840x2160: a render scale above 1.333 (state +0x10, DM_RENDER_SCALE) makes the output the game's own 3840x2160 instead of 2560x1440 docked, and the level stub above draws
+# the 3D views at 1080 x the render scale lines of it (2.0: 3840x2160, native). Four places size the output for it, each x 1.5 then (a multiple of 4), and one budget x 2.25:
+# - the frame buffer: main+0x1087f40 (v131072) keeps the output at +0x10 of the graphics system and maps it to the game's list of seven (640x480 .. 3840x2160). The game's
+#   init (main+0x1087b70) sets it from its start parameters ([x1], 2560x1440 docked), before its call; on a change of mode or tier main+0x6502e0 sets it again from the mode's
+#   size (w21 x w22), after the pick at main+0x112c5e0 that holds it to the list (3840x2160 docked at tier 0, 2560x1440 at tier 1). x16, x17, s0 and s1 are free at both calls
+# - the window textures: the graphics init (main+0x346be50) hands the window its size from the config ([x19+0x9c], 2560x1440 docked) as floats (ldp s0, s1 at +0x3fc); x9,
+#   s2 and s3 are free there. Without it the frame is 3840x2160 and every present crops a 2560x1440 window texture
+# - the render-target memory: the per-frame render targets (main+0x3ed00) take blocks from a budget the app object holds at +0x5b8 (0x13100000, 305 MB) in blocks of +0x5c0
+#   (64 MB). A 3840x2160 frame needs 2.25 times the 2560x1440 one: without it the allocation fails at the first frame of play and the game reads a null block (main+0x404fc).
+#   The app's graphics init (main+0x36ae9d0) copies both into the allocator's setup after +0x88 (ldr x21, [x19, #0x590]); x9, x10, s0..s2 are free there
+# The 3D size: the view-size update (main+0x31d3200) and the level's scale both scale by 1440 / the output's height, so the level stub writes 1.5 x 0.75 x the render scale.
+# The upscaler (roulibr) has no 3840x2160 variant; at 2.0 it has nothing to upscale. 1.333 or less keeps every size the game's own
+above_4_3 = (0xbd401200, 0x1e2d1001, 0x1e210800, 0x1e2e1001, 0x1e212000)   # ldr s0,[x16,#0x10]; s0 = it x 0.75; fcmp s0, 1.0
+init_stub = (0xb9000a68,) + above_4_3 + (0x5400018d, 0x1e2f1000,              # the replaced str w8, [x19, #8]; b.le the call (1.333 or less, or NaN); s0 = 1.5
+             0x29404430, 0x1e220201, 0x1e200821, 0x1e380030, 0x121e7610,      # width x 1.5, a multiple of 4
+             0x1e220221, 0x1e200821, 0x1e380031, 0x121e7631, 0x29004430)      # height x 1.5, a multiple of 4; back to the parameters
+mode_stub = above_4_3 + (0x5400014d, 0x1e2f1000,                              # b.le the replaced ldp; s0 = 1.5
+             0x1e2202a1, 0x1e200821, 0x1e380035, 0x121e76b5,                  # width x 1.5, a multiple of 4
+             0x1e2202c1, 0x1e200821, 0x1e380036, 0x121e76d6, 0x297f27a8)      # height x 1.5, a multiple of 4; the replaced ldp w8, w9, [x29, #-8]
+window_stub = (0x2d538660, 0xbd401122, 0x1e2d1003, 0x1e230842, 0x1e2e1003, 0x1e232040, 0x5400018d, 0x1e2f1002,   # the size [x19+0x9c] (ints in s0, s1); above 1.333: x 1.5
+               0x7e21d803, 0x1e220863, 0x1e390069, 0x121e7529, 0x1e270120,                                       # width x 1.5, a multiple of 4
+               0x7e21d823, 0x1e220863, 0x1e390069, 0x121e7529, 0x1e270121)                                       # height x 1.5, a multiple of 4
+budget_stub = (0xbd401120, 0x1e2d1001, 0x1e210800, 0x1e2e1001, 0x1e212000, 0x540001cd, 0x1e205000,              # above 1.333: x 2.25
+               0xf942de6a, 0x9e230142, 0x1e200842, 0x9e39004a, 0x9270bd4a, 0xf902de6a,                           # the budget (+0x5b8) x 2.25, a multiple of 64 KB
+               0xf942e26a, 0x9e230142, 0x1e200842, 0x9e39004a, 0x9270bd4a, 0xf902e26a,                           # the block size (+0x5c0) x 2.25, a multiple of 64 KB
+               0xf942ca75)                                                                                       # the replaced ldr x21, [x19, #0x590]
+def output_4k(ctx):
+    names = ('4k output size init', '4k output size', '4k window size', '4k graphics init')
+    init, fn, win, gfx = (ctx.others.get(k) for k in names)
+    if None in (init, fn, win, gfx): return   # not all found in this build (a red line from the locator): the game's own sizes, 1.333 at most
+    why = ' x 1.5 when the render scale is above 1.333 (state +0x10, DM_RENDER_SCALE): the game\'s 3840x2160 docked'
+    for site, orig, reg, words, what in ((init + 0xf4, '680a00b9', 16, init_stub, 'output size at start: the parameters\' size, before the call at +0xf8' + why),
+                                         (fn + 0x300, 'a8277f29', 16, mode_stub, 'output size on a mode change: the mode\'s size, after the pick at +0x2fc' + why),
+                                         (win + 0x3fc, '6086532d', 9, window_stub, 'window textures\' size' + why),
+                                         (gfx + 0x88, '75ca42f9', 9, budget_stub, 'render-target memory budget and block size x 2.25 when the render scale is above 1.333')):
+        ctx.site(site, orig)
+        start = ctx.here()
+        if words is init_stub: ctx.emit(words[0]); words = words[1:]   # the replaced store first: the state page's adrp after it
+        ctx.emit(ADRP(reg, ctx.here(), ctx.state))
+        for w in words: ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], what)
+
+
 # shape_anchor.c built with the command in its header comment (__text words, little-endian hex)
 _shape_anchor = (
     '484840b908530034405c40bd01103e1e0028211ee890a8520101271e0108211e2820201e0d520054203840bd0890b8520201271e0208221e0390201e4020231e'
@@ -371,15 +434,19 @@ def dynamic_resolution(ctx):
     if site is None or ctx.others.get('dynamic resolution update') is None: return   # not both found in this build (a red line from the locator): the game's own dynamic resolution
     fs_site(site, '017c40bd')   # ldr s1,[x0,#0x7c]
     has_render_scale = ctx.others.get('render scale') is not None
+    has_4k = all(ctx.others.get(name) is not None for name in output_4k_functions)
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
     if has_render_scale:
         for w in drs_render_scale_guard: emit(w)
-    for w in drs_controller: emit(w)
+    for w in (drs_scaled_controller if has_4k else drs_controller): emit(w)
     why = ('dynamic resolution level: 0 (full resolution) also under a render scale below 1.0, or with state +0x40 (DM_DYNAMIC_RESOLUTION) a climb on the load measured at each level'
            if has_render_scale else
            'dynamic resolution level: 0 (full resolution), or with state +0x40 (DM_DYNAMIC_RESOLUTION) a climb on the load measured at each level')
     fs_put(site, [B(site, start)], why)
     ctx.capabilities.add('DYNAMIC_RESOLUTION')
+    if has_4k:
+        output_4k(ctx)
+        ctx.render_scale = max(ctx.render_scale, 2)
 
 
 # Render scale (DM_RENDER_SCALE, state +0x10, dm/host/loader.c): the 3D views at that fraction of the game's own size, the dynamic resolution held at its top level (as Tears of the
@@ -455,14 +522,14 @@ def render_scale(ctx):
     for w in render_scale_store_body(ADRP(16, s + 4 * 2, ctx.state)): emit(w)
     emit(B(here(), store + 4))
     ctx.put(store, [B(store, s)], 'final 3D view scale x the host render scale below 1.0 (1.0 = the game\'s own)')
-    ctx.render_scale = 1
+    ctx.render_scale = max(ctx.render_scale, 1)
 
 MATCH_FRAME_STEP = {'main': [
     {'name': 'frame ratio from the host\'s step', 'size': 0x9b4, 'fingerprints': ['6ae2aff5344d14568e4dbaf93455e2d8278384bf892ed6c6eca87fef98fbcd1d'], 'stub': frame_step,   # v131072 main+0x6e6be0
      'others': {'dynamic resolution': {'size': 0x294, 'fingerprints': ['7af6ceb0aedf8e0c17dc08ce17fcd6a7cba6d394a0d09e3b504c6d668dc418e7']},   # v131072 main+0x8065e0
                 'dynamic resolution update': {'size': 0xb24, 'fingerprints': ['5a423697838976baf286cffa5e2ceef0d4e037abbcd9d371e90e9e702d61b3d4']},   # main+0x805aa0
                 'render scale': {'size': 0xfc8, 'fingerprints': ['2c1804f08798ceee012ae30a1ba6b177a6b6a61ce732185bad28e9989d05e165']},   # main+0x31d3200, the 3D view size update
-                **screen_shape_functions}},
+                **output_4k_functions, **screen_shape_functions}},
 ]}
 
 # The movie player's pictures per frame. Once a frame the player's update (main+0x3b5ca60 on v131072) adds the frame's time (the time object's +0x18, the frame ratio / 60 s, times

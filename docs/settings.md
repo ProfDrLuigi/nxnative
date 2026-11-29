@@ -11,19 +11,23 @@ The screen before the game starts shows the settings the game supports. A settin
 - [TV](#tv)
 - [Settings in a file](#settings-in-a-file)
 
+The list is in English. A Mac app built with `DM_SETTINGS_LANG=it` for the NSP script shows it, and the window's own buttons, in Italian (`dm/games/settings.it.tsv`; another language takes its own `settings.<lang>.tsv`); what the table lacks stays in English.
+
 ## Tested defaults
 
 Each game comes with the settings it was tested with: its profile in this repository says, for example, that Breath of the Wild runs with Frame buffering and Metal 4 pipelines on, because that combination held a steady 60 fps on an iPhone 17 Pro Max. Those are the defaults the settings screen shows the first time.
 
 When you change a setting and tap **Play**, the app keeps your choice, also when a later build of the app ships other defaults. A setting you leave at its default is not stored: it follows the defaults of the build you have, so a newer build's tested settings reach you without doing anything. **Reset to tested defaults** at the bottom sets every setting back to its default, and **Play** then forgets your choices, so the game's defaults apply again. For testing, a line in `Documents/env.txt` overrides any setting ([Settings in a file](#settings-in-a-file)).
 
-A Mac app carries the same list (`Contents/Resources/dm/launcher.json`), without the iPhone's own Frame-rate counter and Touch feedback, for a front end that starts the app with the chosen values ([Front ends](frontends.md)).
+A Mac app carries the same list (`Contents/Resources/dm/launcher.json`), without the iPhone's own Touch feedback and touch controls, for a front end that starts the app with the chosen values ([Front ends](frontends.md)).
 
 ## Game
 
 ### Frame rate
 
 Games whose speed the app controls (Breath of the Wild, Tears of the Kingdom and a few others) offer **30 fps** or **60 fps**. 60 is smoother; 30 is what the Switch ran and uses less power, so the phone stays cooler and the battery lasts longer. The game runs at real speed either way.
+
+In Breath of the Wild, Tears of the Kingdom and the other games whose every frame step the app hands the game, the choice between 30 and 60 also applies while you play: on the iPhone and iPad in the [in-game menu](#in-game-menu), on a Mac under **Performance › Frame Rate** in the menu bar. The iPhone remembers that choice for the next start; on a Mac it lasts until the game quits, and the settings window's choice applies at the next start. Other games show the Mac menu greyed out and take the frame rate at the next start.
 
 On a Mac, a game checked at that speed (Fire Emblem Fortune's Weave, Mario & Luigi: Brothership) also offers **120 fps**. It needs a screen that shows 120 Hz, and uses more GPU and power. When frames do not fit, during movies, or on a slower screen, the game drops to 60 for a while, so it keeps its real speed. If you see the frame rate move between 60 and 120 and would rather it stayed still, choose 60.
 
@@ -61,6 +65,11 @@ Breath of the Wild renders 1280x720 in handheld mode. Docked it renders its worl
 - **When to change it:** turn it on if the picture looks soft and the device has GPU time to spare: on a Mac, or on an iPhone in handheld mode at 30 fps. For long sessions at 60 fps on an iPhone leave it at Standard.
 - **Cost:** more GPU time each frame, which can increase heat on an iPhone. [Breath of the Wild's measurements](../dm/games/01007EF00011E000/README.md#upscaling-current) cover Mac and iPhone; the matching iPhone Standard run and MetalFX's share of the thermal cost remain unmeasured. Nothing changes while the game's picture is as large as the screen. Unsupported devices and sizes use Standard scaling.
 - **On the Mac:** choose **MetalFX** under **Upscaling** in the [settings window](#the-mac-settings-window)'s Advanced settings, or set `DM_PRESENT_UPSCALE=metalfx` in its `env.txt` (off by default). It helps in a large window or on a 4K screen.
+- **While you play:** the choice also changes from the next frame on, on a device with MetalFX: on the iPhone and iPad in the [in-game menu](#in-game-menu), on a Mac under **Performance › Upscaling** in the menu bar. As with the frame rate, the iPhone remembers it for the next start, and on a Mac it lasts until the game quits.
+
+### HDR
+
+On by default. Switch games draw a standard (SDR) picture. On a screen with HDR turned on (an HDR monitor in its HDR mode, a MacBook Pro's or Pro Display XDR's screen, or an iPhone's or iPad's HDR screen), the app lifts the picture's bright parts above normal white into the screen's HDR range: the sky, light, fire and magic glow, while the rest stays as the game drew it. The screen's own HDR brightness sets how far, at most 2.5 times normal white (`DM_HDR_PEAK` in `env.txt` changes the limit). On a screen without HDR nothing changes. Off keeps the standard picture everywhere. An iPhone's or iPad's Low Power Mode keeps the standard picture.
 
 ### Game's upscaler
 
@@ -78,6 +87,7 @@ flowchart LR
 - **When to change it:** when the game falls short of its frame rate in busy scenes because of GPU time: Donkey Kong Bananza's upscaler is the largest single piece of a heavy frame on an M1 (3.5-5 ms of about 24 in handheld mode). Compare the look side by side before keeping it.
 - **Cost:** none in GPU time (it saves 2.5-4 ms a frame in that case); the picture is Apple's scaler's rather than the game's. Frames where the game renders at its output size are not upscaled and keep the game's shader either way. Devices without MetalFX keep the game's upscaler.
 - **Not the same as [Upscaling](#upscaling):** that one scales the finished picture, HUD included, to the screen; this one replaces the game's own step inside the frame. Both can be on.
+- **While you play:** the choice also changes from the next frame on, to compare the two looks in the same scene: on the iPhone and iPad in the [in-game menu](#in-game-menu), on a Mac under **Performance › Game's upscaler** in the menu bar (greyed out in a game without its own upscaler). The iPhone remembers it for the next start; on a Mac it lasts until the game quits. A frame is drawn wholly one way: a change never mixes the game's network and MetalFX in one picture.
 
 ### Texture filtering
 
@@ -93,6 +103,8 @@ iPhone, iPad and Mac. **Fit**, the default, shows the game's picture (16:9, or t
 
 ### Picture shape
 
+**Match screen on Mac** uses the display selected in the launcher (or `DM_SCREEN`), decided at start. Native fullscreen uses the height below the camera housing; fullscreen around the notch uses the full screen frame. Moving the window to a differently shaped display needs a restart to change the rendered layout.
+
 Games whose profile supports it (Breath of the Wild, Animal Crossing: New Horizons). **iPhone Duo screen (1.43:1)** renders a taller picture of the Duo's own shape: the sides of 16:9 with more above and below, and the HUD at the screen's edges. **16:9** is the Switch's picture. The taller picture has about a quarter more pixels, so it runs a little slower and warmer.
 
 ### Rotation
@@ -101,7 +113,7 @@ iPhone and iPad. **Automatic**, the default, turns with the device as before: la
 
 ### Frame-rate counter
 
-Shows the frames per second at the top left.
+Shows the frames per second at the top left: the frames that reached the screen, not the ones the game asked for. On the iPhone and iPad it also turns on and off in the [in-game menu](#in-game-menu). On a Mac it sits at the top left of the window, also in fullscreen, and **Performance › Frame-Rate Counter** in the menu bar turns it on and off while you play; that choice is kept for the next start, as if you had picked it in the [settings window](#the-mac-settings-window). It is updated twice a second and costs the game no frame of its own. An app packed by the NSP script has it on unless it was packed with `--no-show-fps` (`SHOW_FPS = False`).
 
 ## Controls
 
@@ -234,7 +246,7 @@ Sets every setting back to the game's tested default; **Play** then forgets your
 
 ## The Mac settings window
 
-A Mac app ([A Mac app](development.md#a-mac-app)) shows its settings in a window before the game starts. They are the same settings as on the iPhone, with the same defaults. The window shows the most used ones first: **Frame rate**, **Render scale**, **Console mode**, **Game language**, **Display mode** and **Game rumble**, when the game has them. **Render scale** shows the picture's size in pixels beside the percentage for the chosen **Console mode**, when the game's profile has it (Breath of the Wild: 1600 × 900 docked, 1280 × 720 handheld at 100 %). The others are under **Advanced settings**, in the usual sections, with **Reset to tested defaults**. The window remembers whether Advanced settings is open. **Frame-rate counter** and **Touch feedback** are only on the iPhone.
+A Mac app ([A Mac app](development.md#a-mac-app)) shows its settings in a window before the game starts. They are the same settings as on the iPhone, with the same defaults. The window shows the most used ones first: **Frame rate**, **Render scale**, **Console mode**, **Game language**, **Display mode** and **Game rumble**, when the game has them. **Render scale** shows the picture's size in pixels beside the percentage for the chosen **Console mode**, when the game's profile has it (Breath of the Wild: 1600 × 900 docked, 1280 × 720 handheld at 100 %). The others are under **Advanced settings**, in the usual sections, with **Reset to tested defaults**. The window remembers whether Advanced settings is open. **Touch feedback** is only on the iPhone.
 
 Click **Play** (or press Return) to start the game. **Quit**, ⌘Q or closing the window ends the app without the game. The app remembers your choices for that game, and a game started without the window, from a front end or with the window turned off, uses them too ([Saved choices](frontends.md#saved-choices)). A setting fixed by an `env.txt` or by the program that started the app is shown greyed out.
 
@@ -242,11 +254,24 @@ Turn off **Show this window at launch** to start the game at once with your choi
 
 ### Display mode
 
-**Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
+**Window**, **Fullscreen** or **Fullscreen around the notch**: how the game's window opens. ⌃⌘F or the green button changes it while you play. **Fullscreen around the notch** uses the whole screen of a MacBook with a notch, the strips beside the camera housing too, which hides the picture's top centre; a 16:9 picture is fitted in it, with bars at the sides. It stays on the current desktop instead of a Space of its own, and the menu bar does not come down when the pointer reaches the top; ⌘-Tab to another app puts that app in front as usual. On a screen without a notch, such as a Studio Display, it is the same as **Fullscreen**. A full screen game follows its screen: undock a MacBook from a Studio Display and the game goes around the notch, dock it (or close the lid) and it is a usual full screen on the other screen; a window stays a window. In an `env.txt`: `DM_FULLSCREEN=1`, `2` or `0`.
+
+### Spatial Audio
+
+**On** by default, for a game that mixes surround sound itself (Ocarina of Time). The game is told it plays on a 5.1 system wherever the Mac can render one, and its surround mix plays the way each output does best, switched live when the output changes (the setting stays as you chose it):
+
+- **AirPods and other headphones** (Bluetooth or the headphone jack): through macOS's own Spatial Audio. The Sound menu in the menu bar (or Control Center) then offers **Spatial Audio** for the game: **Fixed**, **Head Tracked** or **Off**, with your personalized profile. The sound comes about 0.15 s later than without it (on top of the AirPods' own delay), which you may notice in timing-heavy moments.
+- **A MacBook's speakers**: as virtual surround, Apple's rendering for the built-in speakers.
+- **A Studio Display or a 5.1 system over HDMI** (six or more channels): the 5.1 as it is, on the device's own speakers.
+- Anything else (USB or AirPlay speakers, virtual devices): stereo, as before.
+
+**Off** plays stereo except on a device with six or more channels, as before. In an `env.txt`: `DM_SPATIAL_AUDIO=auto` or `0`.
 
 ### Switch 2 controllers
 
 **Off** by default. On, the game takes Joy-Con 2 and Pro Controller 2 over Bluetooth: hold the small Sync button on one during the game, until its player lights sweep, to pair it with this Mac; after that a press of any of its buttons connects it ([Switch 2 controllers](playing.md#switch-2-controllers-mac)). macOS asks for Bluetooth access the first time, and again after the app is packed again. In an `env.txt`: `DM_SW2=1`.
+
+**Controllers menu and panel** (in the game window, with Switch 2 controllers on): the **Controller** menu lists the connected Switch 2 controllers, and **Show Controller Window** (⌘⇧P, or `DM_CONTROLLER_WINDOW=1` in an `env.txt` to open it at launch) opens a panel that shows a controller's stick live and marks where it comes to rest each time it is let go, red where the game would see it move past the stick's dead zone. Each stick's dead zone has a slider: it starts at the stick's own, read from the controller, and a value set there is kept on this Mac for that controller and stick (**Stick's own** goes back). The controller does not accept a dead zone of its own, so a console, or another Mac, still uses the controller's. The menu shows each controller's battery level. The panel's top row has **Identify** (flashes the controller's player lights and plays the console's search tone), **Test Rumble** (a short buzz) and **Turn Off** (a button press wakes it). Under them it shows the controller's colours, firmware version, battery (an estimate: "about", from the controller's own voltage thresholds) and the hosts it is paired with. It can also calibrate the stick's centre and reach and save them in the controller, with a backup first; the game uses the new calibration at once. On a Pro Controller 2 either stick can be calibrated. While the panel is open the game gets no input from Switch 2 controllers: close it to play. `DM_SW2_CALIBRATE=1` left on re-centres the stick at every start and so overrides a calibration saved from the panel: turn it off once the panel is used ([Switch 2 controllers over Bluetooth LE](reference/services.md#switch-2-controllers-over-bluetooth-le)).
 
 ### Cloud saves folder
 
@@ -264,7 +289,7 @@ iCloud Drive takes a moment to carry a file from one device to the other. Quit t
 
 ## In-game menu
 
-On the iPhone and iPad the gear at the top centre of the touch controls opens a menu while the game runs; it stays when a controller hides the other controls. It holds **Console mode**, **Picture**, **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start; a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
+On the iPhone and iPad the gear at the top centre of the touch controls opens a menu while the game runs; it stays when a controller hides the other controls. It holds **Frame rate** (when the host steps the game), **Console mode**, **Upscaling**, **Game's upscaler** (when available), **Picture**, **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start; a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
 
 Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen.
 
@@ -282,7 +307,9 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
 | Game language | `DM_LANG` | a language code, such as `ja` |
-| Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
+| Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `2` fullscreen around the notch (`1` on a screen without one), `0` a window |
+| Screen (Mac) | `DM_SCREEN` | The launcher lists connected displays; a zero-based screen index or case-insensitive name also works in the environment. Empty/unset lets macOS place the window. |
+| Spatial Audio (Mac) | `DM_SPATIAL_AUDIO` | `auto` the game's 5.1 on every output the Mac can render it for: macOS's Spatial Audio on headphones, virtual surround on a MacBook's speakers, as it is on six or more channels (default for a game that mixes surround), `0` stereo except on six or more channels |
 | Cloud saves folder (Mac) | `DM_SAVE_SYNC` | a folder; `icloud`: iCloud Drive › nxnative Saves; `0`: off |
 | Picture | `DM_PICTURE_FIT` | `fit` 16:9 with black bars, `fill` covers the screen (or Mac window), cropped |
 | Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs, `auto` the app window's own shape where it is taller than 16:9 (iPad 4:3, iPhone Duo 1.43:1), else 16:9 (iOS only); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape, `0` 16:9 |
@@ -304,3 +331,9 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Performance HUD | `DM_METAL_HUD` | `1`, `0` |
 
 `DM_LAUNCHER=0` skips the settings screen; the choices you saved there still apply. `DM_SAVED_CHOICES=0` starts with the tested defaults and keeps your saved choices for later. How the settings are listed for each game: [dm/games/settings.tsv](../dm/games/settings.tsv).
+
+### Controller tuning and optional filtering
+
+The Mac launcher retains controller-label choices for Nintendo, Xbox and PlayStation. Rumble strength remains available up to 25 times the game's level. The optional minimum duration is shown in milliseconds; the response curve strengthens quiet Core Haptics effects, and sharpness can either follow the game or use a chosen value. These controls do not change the specialized raw HID rumble paths.
+
+**Trilinear filtering** (`DM_TRILINEAR=1`, off by default) smooths transitions between mip levels only where the texture already uses linear minification and magnification filters. It preserves nearest filtering and textures without mipmaps, and works with the existing numeric anisotropic-filtering setting. Restart the game after changing it.

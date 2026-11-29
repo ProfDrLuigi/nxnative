@@ -15,6 +15,7 @@ SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows onl
 # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
 # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
 META = {
+    'unit': r'ms',                          # a range in milliseconds instead of a percentage
     'level': r'basic',                       # a setting a front end shows first; without it, the front end decides
     'needs': r'DM_[A-Z0-9_]+=[^;=]+',        # <VAR>=<value>: a sub-setting, drawn only while the row that sets <VAR> has that value
 }
@@ -75,7 +76,7 @@ def build(gid, patched, control, other_programs=()):
         return macros[name].strip('"')
 
     def shown(cond, n):
-        if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
+        if '&' in cond: return all(shown(c, n) for c in cond.split('&'))   # every condition holds (platform:mac&DM_GAME_SPATIAL_AUDIO!=0)
         if cond == 'always': return True
         if cond == 'mac-mic': return mac_mic
         if cond == 'languages>1': return len(langs) > 1
@@ -135,7 +136,31 @@ def build(gid, patched, control, other_programs=()):
             s.update(on=on_off[0], off=on_off[1], default=on_off[0] if s['default'] == '1' else on_off[1])   # the default as the value the variable takes
         else: sys.exit(f'settings.tsv:{n}: unknown kind {kind}')
         out.append(s)
-    return {'schema': SCHEMA, 'game': g.id, 'settings': out}
+    d = {'schema': SCHEMA, 'game': g.id, 'settings': out}
+    lang = os.environ.get('DM_SETTINGS_LANG', '')
+    if lang: translate(d, lang)
+    return d
+
+
+def translate(d, lang):
+    """The settings window in another language (DM_SETTINGS_LANG=it): settings.<lang>.tsv beside this file, one key and its text per line, tab-separated:
+    <VAR>.label / <VAR>.note / <VAR>=<value> (a choice's option) / section:<Name> / ui:<the window's own English string> (launcher.json's ui, which Launcher.swift's L() reads).
+    What the table lacks stays in English"""
+    path = Path(__file__).with_name(f'settings.{lang}.tsv')
+    if not path.is_file(): sys.exit(f'DM_SETTINGS_LANG={lang}: no {path.name}')
+    t = {}
+    for n, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        if not line.strip() or line.startswith('#'): continue
+        k, sep, v = line.partition('\t')
+        if not sep or not v: sys.exit(f'{path.name}:{n}: <key><tab><text>')
+        t[k] = v
+    for s in d['settings']:
+        e = s['env']
+        s['label'] = t.get(e + '.label', s['label'])
+        if s.get('note'): s['note'] = t.get(e + '.note', s['note'])
+        s['section'] = t.get('section:' + s['section'], s['section'])
+        for o in s.get('options', []): o[1] = t.get(f'{e}={o[0]}', o[1])
+    d['ui'] = {k[3:]: v for k, v in t.items() if k.startswith('ui:')}
 
 
 if __name__ == '__main__':

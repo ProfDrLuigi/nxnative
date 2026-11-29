@@ -44,10 +44,37 @@ class OcarinaDrsStub(unittest.TestCase):
         self.assertEqual(ctx.render_scale, 0)
         self.assertEqual(tuple(words[1:]), patch.drs_controller)
 
+    def test_high_scale_requires_every_output_function(self):
+        def context(missing=None):
+            pos, words, writes = [0x6000000], [], []
+            def emit(w):
+                words.append(w)
+                pos[0] += 4
+            other = {'dynamic resolution': 0x8065e0, 'dynamic resolution update': 0x805aa0, 'render scale': 0x31d3200,
+                     '4k output size init': 0x1087b70, '4k output size': 0x6502e0,
+                     '4k window size': 0x346be50, '4k graphics init': 0x36ae9d0}
+            if missing: other[missing] = None
+            return types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None,
+                                         put=lambda off, ws, why: writes.append(off), state=0x4ea4000,
+                                         render_scale=0, step_max=0, base=0x6e6be0, capabilities=set(), others=other), writes
+        ctx, writes = context()
+        patch.dynamic_resolution(ctx)
+        patch.render_scale(ctx)
+        self.assertEqual(ctx.render_scale, 2)
+        self.assertTrue({0x1087c64, 0x6505e0, 0x346c24c, 0x36aea58} <= set(writes))
+        for missing in patch.output_4k_functions:
+            ctx, writes = context(missing)
+            patch.dynamic_resolution(ctx)
+            patch.render_scale(ctx)
+            self.assertEqual(ctx.render_scale, 1)
+            self.assertFalse({0x1087c64, 0x6505e0, 0x346c24c, 0x36aea58} & set(writes))
+
     @unittest.skipUnless(platform.system() == 'Darwin' and platform.machine() == 'arm64' and shutil.which('clang'), 'needs macOS arm64 and clang')
     def test_drs_controller_threshold_scaling_and_steps(self):
         drs_words = '\n'.join(f'    .long 0x{w:08x}' for w in patch.drs_controller)
         guarded_words = '\n'.join(f'    .long 0x{w:08x}' for w in (*patch.drs_render_scale_guard, *patch.drs_controller))
+        high_words = '\n'.join(f'    .long 0x{w:08x}' for w in patch.drs_scaled_controller)
+        high_guarded_words = '\n'.join(f'    .long 0x{w:08x}' for w in (*patch.drs_render_scale_guard, *patch.drs_scaled_controller))
         status_words = '\n'.join(f'    .long 0x{w:08x}' for w in patch.render_scale_status_body(MOVX(16, 1)))
         store_words = '\n'.join(f'    .long 0x{w:08x}' for w in patch.render_scale_store_body(MOVX(16, 1)))
         asm_src = f'''.text
@@ -72,6 +99,28 @@ _call_drs_guarded:
     ret
 _drs_guarded_stub:
 {guarded_words}
+
+.p2align 2
+.globl _call_drs_high
+_call_drs_high:
+    stp x29, x30, [sp, #-16]!
+    mov x16, x1
+    bl _drs_high_stub
+    ldp x29, x30, [sp], #16
+    ret
+_drs_high_stub:
+{high_words}
+
+.p2align 2
+.globl _call_drs_high_guarded
+_call_drs_high_guarded:
+    stp x29, x30, [sp, #-16]!
+    mov x16, x1
+    bl _drs_high_guarded_stub
+    ldp x29, x30, [sp], #16
+    ret
+_drs_high_guarded_stub:
+{high_guarded_words}
 
 // uint64_t call_rs_status(uint64_t x0_ret, void *state, void *view, uint64_t *nzcv_io, uint64_t *x16_17_io)
 .p2align 2
@@ -122,6 +171,8 @@ _call_rs_store:
 
 extern int call_drs(void *ctrl, void *state);
 extern int call_drs_guarded(void *ctrl, void *state);
+extern int call_drs_high(void *ctrl, void *state);
+extern int call_drs_high_guarded(void *ctrl, void *state);
 extern uint64_t call_rs_status(uint64_t x0_ret, void *state, void *view, uint64_t *nzcv_io, uint64_t *x16_17_io);
 extern float call_rs_store(float s0_in, void *state, void *view, uint64_t *nzcv_io, uint64_t *x16_17_io, uint64_t *q30_31_io);
 
@@ -222,7 +273,43 @@ int main(void) {
         assert(get_u32(state, 0x200) == 1);
     }
 
-    // 6. Render scale status + store stubs: preserve registers/flags, apply once, survive scene reset.
+    // 6. The installed high-resolution path uses a different state slot and
+    // does not replace the latest DRS threshold controller or double-scale the
+    // new lower-range view hook. The first list node carries its float at -8.
+    uint8_t level_node[24] = {0};
+    void *first = level_node + 8;
+    init_ctrl(ctrl, 200.0f, 83.0f, 3, 10);
+    memcpy(ctrl + 0x198, &first, sizeof first);
+    set_f32(level_node, 0, 0.75f);
+    init_state(state, 60.0f, 0);
+    const float high_scales[] = {1.0f, 1.3333333f, 1.5f, 2.0f, 1.0f};
+    const float level_scales[] = {0.75f, 1.0f, 1.6875f, 2.25f, 0.75f};
+    for (size_t i = 0; i < sizeof high_scales / sizeof *high_scales; i++) {
+        set_f32(state, 0x10, high_scales[i]);
+        assert(call_drs_high_guarded(ctrl, state) == 0);
+        assert(fabsf(get_f32(level_node, 0) - level_scales[i]) < 0.00001f);
+        assert(get_f32(state, 0x2a0) == 0.75f); // original scale, not repeatedly multiplied
+    }
+    for (int i = 0; i < 2; i++) {
+        set_f32(state, 0x10, i ? 0.5f : 0.75f);
+        assert(call_drs_high_guarded(ctrl, state) == 0);
+        assert(get_f32(level_node, 0) == 0.75f); // the view hook alone lowers it
+    }
+    // DRS enabled still takes current main's target-dependent threshold path.
+    init_ctrl(ctrl, 134.0f, 83.0f, 0, 10);
+    init_state(state, 30.0f, 1);
+    set_f32(state, 0x10, 2.0f);
+    for (int i = 0; i < 40; i++) assert(call_drs_high_guarded(ctrl, state) == 0);
+    assert(get_f32(state, 0x210) == 134.0f);
+    // An empty linked list returns level zero without reading a missing node.
+    init_ctrl(ctrl, 200.0f, 83.0f, 3, 10);
+    first = ctrl + 0x190;
+    memcpy(ctrl + 0x198, &first, sizeof first);
+    init_state(state, 60.0f, 0);
+    set_f32(state, 0x10, 2.0f);
+    assert(call_drs_high(ctrl, state) == 0);
+
+    // 7. Render scale status + store stubs: preserve registers/flags, apply once, survive scene reset.
     memset(view, 0, sizeof view);
     set_f32(view, 0xe5c, 0.75f);
     for (size_t i = 0; i < sizeof passthrough / sizeof *passthrough; i++) {

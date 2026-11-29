@@ -382,6 +382,12 @@ static void force_check(void) {
     LOG("force: %u entries hit, %u not referenced by this game", g_nforce - unused - disabled, unused);
 }
 
+// The forced take-overs no module's relocation bound (not disabled, not aliases): hle_exefs.c points their definitions at the host, for a mod's code that reaches them
+// without an import
+void dm_force_unbound(void (*cb)(void *ctx, const char *name, void *fn, const char *why), void *ctx) {
+    for (unsigned i = 0; i < g_nforce; i++) if (!g_force_hits[i] && g_force[i].fn) cb(ctx, g_force[i].name, g_force[i].fn, g_force[i].why);
+}
+
 // Read the rewriter table header (segment boundaries, slot numbers); any row beyond the header means an old-format build output (code modified at load time), which is rejected
 static int hex_nibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -512,7 +518,7 @@ void dm_fps_state_apply(void) {
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
     const char *as = getenv("DM_SCREEN_ASPECT");
-    if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
+    if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the front end has resolved it to the screen's shape before this (front_ios.m, front_mac.m), so one left is 16:9
         char *end; float a = strtof(as, &end);
         if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
         else {
@@ -546,6 +552,23 @@ void dm_fps_state_apply(void) {
     }
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
+}
+// The frame rate chosen while the game runs (the in-game menus: front_ios.m dm_setting_live, front_mac.m's Frame Rate menu). Only a game with a frame step state page that the host
+// steps (a target of 30 or 60 at start) takes it at once: the graphics layer reads the target at every present (hle_nvn.c fps_step_cap; a movie's picture rate and the
+// thermal cap still decide over it), the stubs when they run. An engine limiter the host writes (hle_fpslock.c) reads the target once and keeps it, so a game with one needs the next start, as one without a page does.
+// Returns the target in force (30 or 60), or 0 when the game does not take a change at once
+int dm_fps_target_live(void) {
+    if (!dm_fps_state || dm_fps_lock_engine()) return 0;
+    float t = nvn_fstep_target(dm_fps_state);
+    return t <= 0 ? 0 : t <= 30 ? 30 : t <= 40 ? 40 : 60;
+}
+// 30 or 60 (fps_max 120 is for engine limiters only, which have no page): returns 1 when the page took it, 0 when refused (logged)
+int dm_fps_target_set(int fps) {
+    if (!dm_fps_target_live()) { LOG("[RED] frame rate %d fps refused: %s", fps, !dm_fps_state ? "this game has no frame step state page; it takes the frame rate at the next start" : nvn_fstep_target(dm_fps_state) > 0 ? "an engine frame limit the host writes takes it at the next start" : "the game's own frame step runs (DM_FPS_TARGET=0)"); return 0; }
+    int was = nvn_fstep_target_change(dm_fps_state, fps);
+    if (!was) { LOG("[RED] frame rate %d fps refused: must be 30, 40 (a FRAME_STEP_120 build) or 60", fps); return 0; }
+    if (was != fps) LOG("%s: frame step capped at %d fps (was %d), set while the game runs", g_fps_mod, fps, was);
+    return 1;
 }
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);

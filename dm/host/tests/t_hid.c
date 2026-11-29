@@ -22,6 +22,8 @@ static int hid_mutex_lock(pthread_mutex_t *m) {
     return pthread_mutex_lock(m);
 }
 #include "../pad_slots.h"
+#include <mach-o/getsect.h>
+extern const struct mach_header_64 _mh_execute_header;
 void dm_oe_execute(int index, const void *param, size_t n) { (void)index; (void)param; (void)n; }   // DM_CTL "program", "webshot": not exercised here
 void front_web_shot(const char *path) { (void)path; }
 // The controller applet's prompt (front.h): -1 is no window; a test sets the answer and the players that join while it is up
@@ -80,6 +82,7 @@ void crash_dump_now(const char *why) { (void)why; }
 void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path) { (void)a; (void)n; (void)path; }
 void dm_ctl_cvar_i32(uint64_t off, int32_t v) { (void)off; (void)v; }
 void dm_ctl_cvar_f32(uint64_t off, float v) { (void)off; (void)v; }
+int dm_fps_target_set(int fps) { (void)fps; return 0; }   // DM_CTL "fps" (loader.c)
 void dm_gfx_texdump_next(const char *path) { (void)path; }
 void dm_gfx_passdump_next(long n) { (void)n; }
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // DM_CTL "addr" (nvn_mtl.m)
@@ -772,6 +775,39 @@ static void t_motion_live(void) {
     h_hid_SixStates(st, 1, &h);
     CHECK(st[0].acc[2] == -1 && h_hid_SixRest(&h), "co-op: player 2's motion stays on its own sensor");
     dm_motion_clear(1); dm_pad_players(1); g_phone_mode = -1;
+}
+static void t_stick_motion(void) {
+    g_mode = 1; dm_pad_players(3); ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3);
+    hwm_clear(); guest_now = motion_now = 10000000000ull;
+    uint32_t h = 3; SixAxisState sensor; NpadState pad;
+    dm_pad_set(DM_BTN_A, 4000, 5000, DM_STICK_MAX, 0);
+    fill(&pad, NPAD_NO1, STYLE_FULLKEY);
+    CHECK(!dm_stick_motion_enabled() && pad.rx == DM_STICK_MAX, "stick motion: off by default");
+    dm_stick_motion_set(1);
+    fill(&pad, NPAD_NO1, STYLE_FULLKEY);
+    CHECK(pad.rx == 0 && pad.ry == 0 && !(pad.buttons & (1u << 22)), "stick motion: right stick and its direction bits are consumed");
+    CHECK(pad.lx == 4000 && pad.ly == 5000 && (pad.buttons & DM_BTN_A), "stick motion: other inputs still reach the game");
+    h_hid_SixStates(&sensor, 1, &h);
+    for (int i = 0; i < 40; i++) {
+        guest_now = motion_now += 25000000ull;
+        h_hid_SixStates(&sensor, 1, &h);
+    }
+    CHECK(sensor.acc[2] > .99f && sensor.dir[8] < -.99f && fabsf(sensor.gyro[1] - .5f) < .01f, "stick motion: full right can flip the sensor through 180 degrees");
+    dm_pad_set(0, 0, 0, DM_STICK_MAX / 10, 0);
+    guest_now = motion_now += 25000000ull;
+    h_hid_SixStates(&sensor, 1, &h);
+    CHECK(sensor.acc[2] > .99f && sensor.gyro[1] == 0, "stick motion: the dead zone holds the pose without turning");
+    dm_pad_set_player(1, 0, 0, 0, 0, DM_STICK_MAX);
+    fill(&pad, 1, STYLE_FULLKEY);
+    CHECK(pad.ry == DM_STICK_MAX, "stick motion: a separate player keeps their right stick");
+    dm_stick_motion_set(0);
+    fill(&pad, NPAD_NO1, STYLE_FULLKEY);
+    h_hid_SixStates(&sensor, 1, &h);
+    CHECK(pad.rx == DM_STICK_MAX / 10 && sensor.acc[2] == -1, "stick motion: disabling restores the stick and clears its pose");
+    dm_stick_motion_set(1);
+    h_hid_SixStates(&sensor, 1, &h);
+    CHECK(sensor.acc[2] == -1, "stick motion: starts level when re-enabled");
+    dm_stick_motion_set(0); dm_pad_set(0, 0, 0, 0, 0); dm_pad_players(1); hwm_clear();
 }
 static void t_motion_hid(void) {
     g_mode = 1; dm_pad_players(3); ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); g_phone_mode = 0;
@@ -1860,6 +1896,7 @@ int main(void) {
     t_rumble_log();
     t_motion_threads();
     t_motion_live();
+    t_stick_motion();
     t_motion_hid();
     t_npad_imu_samples();
     t_imu_noise();
@@ -1902,6 +1939,19 @@ int main(void) {
         for (int i = 0; i < DM_PLAYERS; i++) pad_slot_take_lowest(&f, &o[i], "pad");
         CHECK(pad_slot_take_lowest(&f, &o[DM_PLAYERS], "pad") == -1, "press: none left when every player is held");
         CHECK(pad_slot_take_lowest(&f, NULL, "pad") == -1, "press: no owner, no slot");
+    }
+    {   // Issue #3194 (Cyberpunk 2077, SDK 20.5.3): nn::hid::GetMouseState(MouseState *, const MouseHandle &). Without a take-over the SDK's own one opens the hid service
+        // (abort 0xe15, sdk+0x64c250). Looked up by its mangled name in the real swforce registrations, as the game's import is bound: no USB mouse, so a zeroed MouseState with a sampling number
+        unsigned long bytes = 0; const hle_force_ent *e = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+        uint32_t (*get)(void *, const void *) = NULL; unsigned n = 0;
+        for (size_t i = 0; e && i < bytes / sizeof *e; i++) if (!strcmp(e[i].name, "_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateERKNS0_11MouseHandleE")) { n++; get = (uint32_t (*)(void *, const void *))e[i].fn; }
+        CHECK(n == 1 && get, "GetMouseState(MouseState *, const MouseHandle &) is taken over");
+        if (get) {
+            uint8_t st[0x28 + 8]; memset(st, 0xee, sizeof st); uint64_t handle = 0;
+            uint32_t r = get(st, &handle); int64_t samp; memcpy(&samp, st, 8); int zero = 1;
+            for (int i = 8; i < 0x28; i++) zero &= !st[i];
+            CHECK(r == 0 && samp > 0 && zero && st[0x28] == 0xee, "it answers no mouse: 0x28 bytes, a sampling number and nothing else, and no failure Result");
+        }
     }
     t_bind_gap();
     printf("hid players: %d checks, %d failed\n", checks, fails);

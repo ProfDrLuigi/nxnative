@@ -65,6 +65,7 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include "nvn_hmap.h"
 #include "nvn_owner.h"   // the serial tables (serial_put, tex_put, tex_get, the pins, the held counts) and their lock g_smu
 #include "../../host/dm.h"
+#include "../../host/fps_meter.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
 #include <mach-o/dyld.h>
@@ -3062,7 +3063,8 @@ static void gpu_capture_frame(uint64_t f) {
         else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
     } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
 }
-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); }
+static void up_mfx_frame(uint64_t f);   // the game's upscaler for this frame (DM_UPSCALER, changed while the game runs)
+void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); up_mfx_frame(f); gpu_capture_frame(f); }
 // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
 // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
 // last (release), so readers never observe a newly claimed slot with pending = 0.
@@ -6773,11 +6775,11 @@ void mtl_pkg_edge_stats(uint64_t *allocs, uint64_t *bytes, uint64_t *peak_bytes,
 }
 uint64_t mtl_pkg_miss(void) { return g_pkg_miss; }
 static void treg_retire_serial(uint64_t ser);
-void mtl_tex_release(tex_t *t) {
-    if (!t->serial) return;
+int mtl_tex_release(tex_t *t) {
+    if (!t->serial) return 1;
     pthread_mutex_lock(&g_smu);
     int was_live = own_tex_end_locked(t);   // -1: a copy's Finalize, the texture's own object still holds it (nvn_owner.m)
-    if (was_live < 0) { pthread_mutex_unlock(&g_smu); return; }
+    if (was_live < 0) { pthread_mutex_unlock(&g_smu); return 0; }
     free(nvn_hm_del(&g_image_desc, &t->serial));
     pthread_mutex_lock(&g_cpu_tex_mu);
     cpu_pool *cp = cpu_pool_get(t->pool, 0);
@@ -6796,6 +6798,7 @@ void mtl_tex_release(tex_t *t) {
     // found them all retired already, and the walks took about as much of the game thread as the game. Descriptors registered after the first release are
     // retired at registration (mtl_reg_tex), so there is nothing left for a later walk to do
     if (was_live) { movie_tex_retire(t); treg_retire_serial(t->serial); }
+    return 1;
 }
 
 // ---------- Render passes: SetRenderTargets opens a new pass; clears before the first command in the pass are folded into the load action ----------
@@ -7090,8 +7093,15 @@ static int udc_on(void) {
 // (sw_mode) and asks sw_on at each use; one that must stay the same over a pass latches it when the pass begins
 static _Atomic long g_ab_phase; static long g_ab_len = -1;
 static long ab_len(void) { if (g_ab_len < 0) { const char *e = getenv("DM_AB"); g_ab_len = e ? atol(e) : 0; if (g_ab_len < 0) g_ab_len = 0; if (g_ab_len) MLOG("DM_AB: switches set to ab alternate every %ld frames (phase 0 with all of them off)", g_ab_len); } return g_ab_len; }
-enum { SW_MAX = 8 }; static const char *g_sw_name[SW_MAX]; static int g_sw_mode[SW_MAX], g_sw_n;
+enum { SW_MAX = 16 }; static const char *g_sw_name[SW_MAX]; static int g_sw_mode[SW_MAX], g_sw_n;
 static inline int sw_on_at(int m, long ph) { if (m < 2) return m; int n = (m - 2) & 15, mask = (m - 2) >> 4; return mask >> (ph % n) & 1; }
+// The [ab] line's record of switch <name> in mode m (sw_mode; a player's choice that ends an ab switch's alternation sets it again), once per name
+static void sw_note(const char *name, int m) {
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT; os_unfair_lock_lock(&lk);
+    int k = 0; while (k < g_sw_n && strcmp(g_sw_name[k], name)) k++;
+    if (k < g_sw_n) g_sw_mode[k] = m; else if (g_sw_n < SW_MAX) { g_sw_name[g_sw_n] = name; g_sw_mode[g_sw_n] = m; g_sw_n++; }
+    os_unfair_lock_unlock(&lk);
+}
 // The mode of switch <name>: 0 off, 1 on, 2 + n + 16 * mask = on in the phases whose number modulo n is in mask; ab without DM_AB is off
 static int sw_mode(const char *name, int dflt) {
     const char *e = getenv(name); int m = dflt, mask = 2, n = 2;
@@ -7103,7 +7113,7 @@ static int sw_mode(const char *name, int dflt) {
         if (!ab_len()) MLOG("[RED] %s=%s needs DM_AB=<frames>: the switch is off", name, e); }
     else if (e) m = atoi(e) ? 1 : 0;
     if (m >= 2) MLOG("%s: on in the DM_AB phases whose number modulo %d is in the set %#x", name, n, mask);
-    if (m >= 2 && g_sw_n < SW_MAX) { g_sw_name[g_sw_n] = name; g_sw_mode[g_sw_n++] = m; }   // the [ab] lines name the switches that alternate: a table of every switch read filled up before the later ones
+    if (m >= 2) sw_note(name, m);   // the [ab] lines name the switches that alternate: a table of every switch read filled up before the later ones
     return m;
 }
 static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
@@ -7342,7 +7352,7 @@ static void rt_mirror_flush(void) {
     }
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
-static int g_nbcp; static void bcp_flush(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m); static void bcp_idx(int id_, const tex_t *t, int add);
+static int g_nbcp; static void bcp_flush(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m, int img); static void bcp_idx(int id_, const tex_t *t, int add);
 static int bcp_before(const tex_t *t, id<MTLTexture> m, tex_t *o); static void bcp_after(const tex_t *t, unsigned level, const NVNcopyRegion *r); static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, const NVNcopyRegion *r);   // compressed-alias pairs: sides written in this pass or dispatch (bcp_wrote)
 // Deferred unbind (DM_NVN_UNBIND_DEFER, on by default). An empty binding carries no GPU work: keep the open pass across state records so the next SET_RT can use same-target
 // continuation. An op outside unb_keeps ends the pass first. The old attachments and queued mesh draws are finalized before the empty binding takes effect, including when the pass ends
@@ -7516,7 +7526,7 @@ static MTLPixelFormat rt_view_fmt_predict(const tex_t *t, id<MTLTexture> base, c
     return rt_view_fmt(base, v, has_v);
 }
 static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
-    id<MTLTexture> base = tex_mtl_replay(t); sparse_gpu_wrote(t); tu_wrote(base); bcp_wrote(t, base);
+    id<MTLTexture> base = tex_mtl_replay(t); sparse_gpu_wrote(t); tu_wrote(base); bcp_wrote(t, base, 0);
     // A texture made without render-target use (packaged or CPU-written, uploaded from its storage) drawn into: give it that use, as a clear of one does (clear_tex). Metal's validation
     // stops at such an attachment; without it Tears of the Kingdom drew its terrain normal maps into textures made for reading only
     if (base && !(base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(base.pixelFormat) && base.sampleCount == 1) base = tex_upgrade(t, base, MTLTextureUsageRenderTarget, base.pixelFormat);
@@ -7965,8 +7975,8 @@ static void shmap_read(void) {
     NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
     NvShader *geo_bg_v[5], *geo_bgv_v; uint8_t geo_bg_tried;   // its kernels by input topology (_bg<n>) and its reader (_bgv), looked up once (bit 7: the reader)
     NSMutableDictionary *geo_mesh;   // a vertex shader's mesh entries by lean kernel key (geo_mesh_fn; NSNull: none)
-    uint8_t up_mfx;   // a compute shader that is the game's own upscaler (DM_GAME_UPSCALER_KEYS, from the shader map): 0 not decided, 1 drawn by MetalFX when DM_UPSCALER=metalfx, 2 not one or one its colour keeps (up_mfx_wanted)
-    uint8_t up_color;   // such a shader's colour, from its code at load with DM_UPSCALER=metalfx (up_mfx_color; UP_COLOR_UNREAD otherwise)
+    uint8_t up_mfx;   // a compute shader that is the game's own upscaler (DM_GAME_UPSCALER_KEYS, from the shader map): 0 not decided, 1 drawn by MetalFX in frames that choose it (DM_UPSCALER, up_mfx_on), 2 not one or one its colour keeps (up_mfx_wanted)
+    uint8_t up_color;   // such a shader's colour, from its code at load on a GPU with MetalFX's spatial scaler, whatever DM_UPSCALER is now (up_mfx_color; UP_COLOR_UNREAD otherwise)
     int gs_loc, lay_loc; char gs_comp, lay_comp;   // a slice-writing geometry shader (no function: the layer comes from input gs_loc.gs_comp) / a vertex shader with layer entry points writing output lay_loc.lay_comp (dmsh_build.py gs_slice, vs_layer_entry); -1 = none
     uint8_t buf_n, buf_idx[NVN_REFL_MAXB];   // and those that read a buffer or a handle out of one (sh_buf_list), made with tex_idx
     uint8_t tex_n, tex_idx[NVN_REFL_MAXB]; int lists_nb;   // rf.b's bindings that name a texture or an image, in order (sh_tex_list; lists_nb: the rf.nb it was made for + 1, 0 = not made)
@@ -9530,6 +9540,16 @@ static id<MTLSamplerState> samp_pool_zero(void) {   // Caller holds g_rmu
     }
     return s;
 }
+// Optional mip blending for texture samplers which already filter linearly (PR #335).
+// g_rmu serializes the first read, as for the anisotropy floor below; this is a launch setting.
+static int dm_trilinear(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_TRILINEAR"); on = e && atoi(e) ? 1 : 0;
+        if (on) MLOG("DM_TRILINEAR=1: linearly filtered samplers also blend between mip levels");
+    }
+    return on;
+}
 static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
     if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
@@ -9540,6 +9560,9 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.magFilter = p.magf ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.minFilter = (p.minf == 1 || p.minf == 3 || p.minf == 5) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.mipFilter = p.minf <= 1 ? MTLSamplerMipFilterNotMipmapped : (p.minf == 2 || p.minf == 3) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
+    // Keep nearest-filtered art and samplers without mips exactly as authored.
+    if (dm_trilinear() && d.mipFilter == MTLSamplerMipFilterNearest && d.minFilter == MTLSamplerMinMagFilterLinear)
+        d.mipFilter = MTLSamplerMipFilterLinear;
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
     d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
     d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
@@ -11815,7 +11838,24 @@ static NSString *ga_dir(void) {
 static int ga_own(void) { return NSBundle.mainBundle.bundleIdentifier.length > 0 && ga_dir() != nil; }   // the folder is this game's app's, not every program's
 static NSSet<NSString *> *ga_list(NSString *dir) {
     NSArray<NSString *> *a = dir ? [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] : nil;
-    return [NSSet setWithArray:[a filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'gpuarchiver-'"]] ?: @[]];
+    NSMutableSet<NSString *> *old = [NSMutableSet set];
+    for (NSString *name in a) {
+        if (![name hasPrefix:@"gpuarchiver-"]) continue;
+        struct stat st;
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        if (lstat(path.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode)) continue;   // names can also be files or links; Metal's state is a directory
+        [old addObject:name];
+    }
+    return old;
+}
+static int ga_remove(NSString *dir, NSSet<NSString *> *old) {
+    int removed = 0;
+    for (NSString *name in old) {
+        NSString *path = [dir stringByAppendingPathComponent:name]; struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode)) continue;   // recheck after the snapshot before removing
+        if ([NSFileManager.defaultManager removeItemAtPath:path error:nil]) removed++;
+    }
+    return removed;
 }
 // The lock beside dir, held shared from here on through *fd (left open for the run: the lock ends with the process, a forked child sharing it). → the folders of earlier runs
 // to remove, when no other copy holds the lock; nil otherwise. Listed under the exclusive lock, before this process makes a serializer: a copy starting meanwhile waits for the
@@ -12223,7 +12263,7 @@ static void pso4_init_once(void) {
                 if (lock_fd < 0) MLOG("[RED] pipeline archive: no lock beside %s: Metal's build folders there are left alone this run, and this run's may go with another copy's start", gd.UTF8String);
                 else if (!old) MLOG("pipeline archive: another copy of this app is running: Metal's build folders in %s are left alone", gd.UTF8String);
                 if (old.count) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                    uint64_t t0 = bp_now(); int n = 0; for (NSString *name in old) n += [NSFileManager.defaultManager removeItemAtPath:[gd stringByAppendingPathComponent:name] error:nil];
+                    uint64_t t0 = bp_now(); int n = ga_remove(gd, old);
                     MLOG("pipeline archive: %d of %lu of Metal's build folders left by earlier runs removed from %s in %.1f s", n, (unsigned long)old.count, gd.UTF8String, (bp_now() - t0) / 1e9);
                 });
             }
@@ -15053,7 +15093,7 @@ static void image_prepare_one(int tid, const nvn_rbind *b) {
     int reinterpret = b->atom && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
     int upgrade = base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret);
     os_unfair_lock_unlock(&g_rmu);
-    bcp_wrote(&image, base);   // propagate image stores to a compressed-alias pair
+    bcp_wrote(&image, base, 1);   // propagate image stores to a compressed-alias pair
     if (base && !fam_is_valid(base)) fam_prepare_write(base, 0);   // clear a mismatched compressed family target before shader image writes
     if (!upgrade) return;
     rp_end();
@@ -19680,22 +19720,29 @@ static void draw_tex(const p_draw_tex *c) {
 // RGBA32UI texture at the storage of its 5544x5544 BC3 tile cache (31 MB it does not make); the arena floor was black. Mortal Kombat 11 stores: BC3CompressTexture's compute shader
 // writes 320x270 RGBA32UI blocks through an image over a 1280x1080 BC3 character portrait, which showed colourful static (PR #2802). The fills in the upload batch take the other
 // side as the segments before left it: a side made and only read in the segment that wrote the other side reads the write before it (docs/reference/rendering.md). DM_NVN_BC_ALIAS=0
-// turns pairs off, for an A/B test
+// turns pairs off, for an A/B test.
+// Two uncompressed textures of different texel sizes over the same storage, one as many times as wide as its texels are smaller with the same height, are a pair the same way:
+// their block-linear layouts have the same rows of bytes, so a texel of the wider format is the narrower one's texels side by side. Ocarina of Time 1.0.0's upscaler (agl NDSR,
+// 2c5bf33d90be0d91) stores four bytes a pixel through an R8 image four times as wide as the RGBA8 texture 5481211fa5d24a7d then reads; that texture kept its clear, and the world
+// drew black (1.1.1 stores through an R32UI image of the read's own size). Two uncompressed textures of one texel size and other formats are a pair too: its next pass writes an
+// R32UI image that the last one reads as RGB9E5, which NVIDIA's GPUs take through an R32UI view (1.1.1 binds that view; 1.0.0 registers a texture of each format)
 static int bcp_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_NVN_BC_ALIAS"); on = !(e && !strcmp(e, "0")); if (!on) MLOG("DM_NVN_BC_ALIAS=0: textures aliasing compressed ones are written alone (diagnostic)"); }
     return on;
 }
-// A texture's side of a pair: its bytes a texel or a block (8 or 16), negated for a BC format; 0 for none (a 2D, single-sample, block-linear texture with storage only)
+// A texture's side of a pair: its bytes a texel (1, 2, 4, 8 or 16) or a block (8 or 16), negated for a BC format; 0 for none (a 2D, single-sample, block-linear texture with storage only)
 static int bcp_kind(const tex_t *t) {
     if (!t->mem || t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return 0;
     int bw = 0, bh = 0, b = nvn_fmt_bpb(t->d.format, &bw, &bh);
-    if (b != 8 && b != 16) return 0;
-    if (bw == 4 && bh == 4 && nvn_fmt_bc(t->d.format)) return -b;
-    return bw == 1 && bh == 1 ? b : 0;
+    if (bw == 4 && bh == 4 && nvn_fmt_bc(t->d.format)) return b == 8 || b == 16 ? -b : 0;
+    return bw == 1 && bh == 1 && b && !(b & (b - 1)) && b <= 16 ? b : 0;
 }
 static int bcp_match(const tex_t *a, int ka, const tex_t *b, int kb) {   // a (side ka) and b (side kb) are the two sides of one pair
-    if (!ka || ka + kb || a->mem != b->mem || a->serial == b->serial) return 0;
+    if (!ka || !kb || a->mem != b->mem || a->serial == b->serial) return 0;
+    if (ka > 0 && kb > 0)   // both uncompressed: other formats over the same rows of bytes
+        return a->d.format != b->d.format && a->d.width * (uint32_t)ka == b->d.width * (uint32_t)kb && a->d.height == b->d.height;
+    if (ka + kb) return 0;
     const tex_t *bc = ka < 0 ? a : b, *u = ka < 0 ? b : a;
     return (bc->d.width + 3) / 4 == u->d.width && (bc->d.height + 3) / 4 == u->d.height;
 }
@@ -19725,15 +19772,27 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
     } else if (c && i < c->n) { c->e[i] = c->e[--c->n]; if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); } }
     os_unfair_lock_unlock(&g_bcp_lk);
 }
-// The other side of t's pair as registered (*o): 1 when t has one. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
-static int bcp_find(const tex_t *t, tex_t *o) {
+// The other sides of t's pairs as registered (o[], up to max): how many. One for each format and width, the newest registration of it: Ocarina of Time 1.0.0 registers its upscaler's
+// textures anew each frame at the same storage, and the older ones stay registered (registrations alike share one host texture). Several formats over the same bytes each take a
+// write: its upscaler writes an R32UI image that the next pass reads as RGB9E5, at storage its scene also took as R11G11B10F. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
+enum { BCP_SIDES = 4 };
+static int bcp_find_all(const tex_t *t, tex_t *o, int max) {
     int k = bcp_kind(t); if (!k || !g_bcp_idx.n || !bcp_on()) return 0;
-    int got = 0; const void *key = t->mem;
+    int n = 0; const void *key = t->mem;
     os_unfair_lock_lock(&g_bcp_lk);
     const bcp_cell *c = nvn_hm_get(&g_bcp_idx, &key);
-    for (uint32_t i = 0; c && i < c->n && !got; i++) if (bcp_match(t, k, &c->e[i].t, bcp_kind(&c->e[i].t))) { *o = c->e[i].t; got = 1; }
+    for (uint32_t i = 0; c && i < c->n; i++) {
+        const tex_t *e = &c->e[i].t; if (!bcp_match(t, k, e, bcp_kind(e))) continue;
+        int j = 0; while (j < n && (o[j].d.format != e->d.format || o[j].d.width != e->d.width)) j++;
+        if (j < n) { if (e->serial > o[j].serial) o[j] = *e; } else if (n < max) o[n++] = *e;
+    }
     os_unfair_lock_unlock(&g_bcp_lk);
-    return got;
+    return n;
+}
+static int bcp_find(const tex_t *t, tex_t *o) {   // the newest of them
+    tex_t all[BCP_SIDES]; int n = bcp_find_all(t, all, BCP_SIDES);
+    for (int i = 0; i < n; i++) if (!i || all[i].serial > o->serial) *o = all[i];
+    return n > 0;
 }
 // The host texture a side already has, made by nothing: its serial's, else the shared or packaged one of its storage and description; the base texture of a view
 static id<MTLTexture> bcp_have(const tex_t *t) {
@@ -19752,25 +19811,27 @@ static void bcp_mark(id<MTLTexture> a, id<MTLTexture> b) {
     objc_setAssociatedObject(b, &g_bcp_key, [NSValue valueWithPointer:(__bridge void *)a], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static uint64_t g_bc_alias_n, g_bcp_copies, g_bcp_fills, g_bcp_ups;   // copies into an uncompressed side that went into the compressed texture; writes copied into the other side; sides filled before a write; upload-batch copies (bcp_up_blocks)
-// Blocks [fx, fx + nx) x [fy, fy + ny) of level fl of `from` going to level tl of `to` at block (tx, ty): one texture compressed (4x4 pixels a block), the other one texel a block of the
-// same size, clipped to both levels. 0 when the two cannot be copied (formats, levels); 1 with *g filled, g->img 0 when the region lies outside a level
+// Blocks [fx, fx + nx) x [fy, fy + ny) of level fl of `from` going to level tl of `to` at block (tx, ty), clipped to both levels. A block is a unit of the pair's bytes: a compressed
+// texture's 4x4 pixels and the other texture's one texel of the same size; of two uncompressed textures, a texel of the wider format and as many of the narrower one side by side.
+// 0 when the two cannot be copied (formats, levels); 1 with *g filled, g->img 0 when the region lies outside a level
 enum { BCP_WHOLE = 1 << 30 };   // a region's block count meaning "to the level's edge"
 typedef struct { MTLOrigin fo, too; MTLSize fs, ts; NSUInteger row, img; } bcp_geo;
 static int bcp_geom(id<MTLTexture> from, unsigned fl, NSUInteger fx, NSUInteger fy, NSUInteger nx, NSUInteger ny, id<MTLTexture> to, unsigned tl, NSUInteger tx, NSUInteger ty, bcp_geo *g) {
     int fc = mtl_fmt_block(from.pixelFormat), tc = mtl_fmt_block(to.pixelFormat);
-    size_t tb = fc ? (size_t)bc_block_bytes(from.pixelFormat) : mtl_pf_bytes(from.pixelFormat);
-    if (fc == tc || (tb != 8 && tb != 16) || tb != (tc ? (size_t)bc_block_bytes(to.pixelFormat) : mtl_pf_bytes(to.pixelFormat)) || mtl_fmt_depth(fc ? to.pixelFormat : from.pixelFormat)
+    size_t fb = fc ? (size_t)bc_block_bytes(from.pixelFormat) : mtl_pf_bytes(from.pixelFormat), tb = tc ? (size_t)bc_block_bytes(to.pixelFormat) : mtl_pf_bytes(to.pixelFormat), ub = MAX(fb, tb);
+    if ((fc && tc) || !fb || !tb || ub % fb || ub % tb || ((fc || tc) && (fb != tb || (ub != 8 && ub != 16))) || mtl_fmt_depth(from.pixelFormat) || mtl_fmt_depth(to.pixelFormat)
         || fl >= from.mipmapLevelCount || tl >= to.mipmapLevelCount) return 0;
     *g = (bcp_geo){0};
+    NSUInteger fux = fc ? 4 : ub / fb, fuy = fc ? 4 : 1, tux = tc ? 4 : ub / tb, tuy = tc ? 4 : 1;   // a block's texels on each side
     NSUInteger fw = MAX(from.width >> fl, (NSUInteger)1), fh = MAX(from.height >> fl, (NSUInteger)1), tw = MAX(to.width >> tl, (NSUInteger)1), th = MAX(to.height >> tl, (NSUInteger)1);
-    NSUInteger fbw = fc ? (fw + 3) / 4 : fw, fbh = fc ? (fh + 3) / 4 : fh, tbw = tc ? (tw + 3) / 4 : tw, tbh = tc ? (th + 3) / 4 : th;   // the levels in blocks
+    NSUInteger fbw = (fw + fux - 1) / fux, fbh = (fh + fuy - 1) / fuy, tbw = (tw + tux - 1) / tux, tbh = (th + tuy - 1) / tuy;   // the levels in blocks
     if (fx >= fbw || fy >= fbh || tx >= tbw || ty >= tbh) return 1;
     nx = MIN(nx, MIN(fbw - fx, tbw - tx)); ny = MIN(ny, MIN(fbh - fy, tbh - ty));
     if (!nx || !ny) return 1;
-    g->row = nx * tb; g->img = g->row * ny;
-    g->fo = fc ? MTLOriginMake(fx * 4, fy * 4, 0) : MTLOriginMake(fx, fy, 0); g->too = tc ? MTLOriginMake(tx * 4, ty * 4, 0) : MTLOriginMake(tx, ty, 0);
-    g->fs = fc ? MTLSizeMake(MIN(nx * 4, fw - fx * 4), MIN(ny * 4, fh - fy * 4), 1) : MTLSizeMake(nx, ny, 1);   // a compressed region may end in a partial block only at the level's edge
-    g->ts = tc ? MTLSizeMake(MIN(nx * 4, tw - tx * 4), MIN(ny * 4, th - ty * 4), 1) : MTLSizeMake(nx, ny, 1);
+    g->row = nx * ub; g->img = g->row * ny;
+    g->fo = MTLOriginMake(fx * fux, fy * fuy, 0); g->too = MTLOriginMake(tx * tux, ty * tuy, 0);
+    g->fs = MTLSizeMake(MIN(nx * fux, fw - fx * fux), MIN(ny * fuy, fh - fy * fuy), 1);   // a compressed region may end in a partial block only at the level's edge
+    g->ts = MTLSizeMake(MIN(nx * tux, tw - tx * tux), MIN(ny * tuy, th - ty * tuy), 1);
     return 1;
 }
 // The copy in the replay's own command order: in the copy encoder behind its barrier (blit), through a private staging buffer every copy reuses (blit orders each after the one before),
@@ -19825,6 +19886,7 @@ static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, const 
     id<MTLTexture> om = to_bc ? tex_mtl_replay(&o) : bcp_have(&o);   // the compressed side is made (shaders sample it); an uncompressed one follows only a texture it has
     while (om.parentTexture) om = om.parentTexture;
     if (!om || om == m) return;
+    if (bcp_kind(t) > 0 && !to_bc) r = NULL;   // two uncompressed sides: the whole level
     NSUInteger bx = 0, by = 0, nx = BCP_WHOLE, ny = BCP_WHOLE;
     if (r) {
         if (r->xoffset < 0 || r->yoffset < 0 || r->width <= 0 || r->height <= 0) return;
@@ -19842,7 +19904,7 @@ static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, const 
     PD("t compressed alias: ser=%llu → ser=%llu level %u blocks %lu,%lu size %lux%lu", (unsigned long long)t->serial, (unsigned long long)o.serial, level, (unsigned long)bx, (unsigned long)by,
        (unsigned long)MIN(nx, (NSUInteger)99999), (unsigned long)MIN(ny, (NSUInteger)99999));
 }
-static void bcp_after(const tex_t *t, unsigned level, const NVNcopyRegion *r) { tex_t o; if (bcp_find(t, &o)) bcp_after_to(t, &o, level, r); }
+static void bcp_after(const tex_t *t, unsigned level, const NVNcopyRegion *r) { tex_t o[BCP_SIDES]; int n = bcp_find_all(t, o, BCP_SIDES); for (int i = 0; i < n; i++) bcp_after_to(t, &o[i], level, r); }
 // A side's host texture just made as a GPU texture (tex_mtl_, before its fill from storage or zeros): filled from the other side's texture when that one has one, as the storage
 // holds those bytes on the console. A side made where no copy may run in the replay's order (a texture binding resolved for a draw inside a render pass) and read before its first
 // write saw what it was made with. The fill runs in the upload batch, so it takes the other side as the segments before this one left it; a write of the other side earlier in
@@ -19859,22 +19921,32 @@ static int bcp_up_fill(const tex_t *t, id<MTLTexture> mt) {
 // takes them too, in the same upload batch. On the console the CPU's write is a write of both; an uncompressed side the shaders write is a GPU texture, never taken from its
 // storage (tex_storage_ok), and kept its old bytes
 static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {
-    tex_t o; if (!mt || !bcp_find(t, &o)) return;
-    id<MTLTexture> om = bcp_have(&o), m = mt; while (m.parentTexture) m = m.parentTexture;
-    if (!om || om == m || !bcp_up_blocks(m, om)) return;
-    static int nl; if (nl++ < 4) MLOG("compressed alias: the CPU's bytes uploaded into ser=%llu (%ux%u format %#x) go into ser=%llu (%ux%u format %#x) in the upload batch", (unsigned long long)t->serial,
-                                    t->d.width, t->d.height, t->d.format, (unsigned long long)o.serial, o.d.width, o.d.height, o.d.format);
+    tex_t all[BCP_SIDES]; int n = mt ? bcp_find_all(t, all, BCP_SIDES) : 0;
+    id<MTLTexture> m = mt; while (m.parentTexture) m = m.parentTexture;
+    for (int i = 0; i < n; i++) {
+        const tex_t o = all[i]; id<MTLTexture> om = bcp_have(&o);
+        if (!om || om == m || !bcp_up_blocks(m, om)) continue;
+        static int nl; if (nl++ < 4) MLOG("compressed alias: the CPU's bytes uploaded into ser=%llu (%ux%u format %#x) go into ser=%llu (%ux%u format %#x) in the upload batch", (unsigned long long)t->serial,
+                                        t->d.width, t->d.height, t->d.format, (unsigned long long)o.serial, o.d.width, o.d.height, o.d.format);
+    }
 }
 // Writes that land later in command order: image stores of a dispatch or a draw, render targets. Each side is filled before (bcp_before), and copied into the other side when the
 // dispatch or the render pass has ended (bcp_flush from dispatch and rp_end_at), once however often the pass wrote it
-enum { BCP_PEND = 16 };
+enum { BCP_PEND = 64 };
 static tex_t g_bcp_pend[BCP_PEND][2];   // a written side and its other side, found when noted: the flush runs in rp_end_at, which may be reached with g_rmu held, and so looks nothing up
-static void bcp_wrote(const tex_t *t, id<MTLTexture> m) {
+// img: an image store. Two uncompressed sides follow image stores only: OoT 1.0.0's NDSR links are image stores, while 1.1.1 draws its R11G11B10F scene target over storage it
+// also takes as RGB9E5 and never reads the one through the other; a whole-level copy after each of those passes was 18 a frame at 1080p
+static void bcp_wrote(const tex_t *t, id<MTLTexture> m, int img) {
     if (!bcp_kind(t) || !g_bcp_idx.n) return;
-    tex_t o; if (!bcp_before(t, m, &o)) return;
-    for (int i = 0; i < g_nbcp; i++) if (g_bcp_pend[i][0].serial == t->serial && g_bcp_pend[i][0].mem == t->mem) return;
-    if (g_nbcp == BCP_PEND) { RED_ONCE(168, "compressed alias: more than %d sides written in one pass; ser=%llu is not copied into its other side", BCP_PEND, (unsigned long long)t->serial); return; }
-    g_bcp_pend[g_nbcp][0] = *t; g_bcp_pend[g_nbcp++][1] = o;
+    tex_t o[BCP_SIDES]; int n = 0, all = bcp_find_all(t, o, BCP_SIDES);
+    for (int j = 0; j < all; j++) if (img || bcp_kind(t) < 0 || bcp_kind(&o[j]) < 0) o[n++] = o[j];
+    { tex_t f; if (!n || !bcp_before(t, m, &f)) return; }
+    for (int j = 0; j < n; j++) {
+        int dup = 0; for (int i = 0; i < g_nbcp && !dup; i++) dup = g_bcp_pend[i][0].serial == t->serial && g_bcp_pend[i][0].mem == t->mem && g_bcp_pend[i][1].serial == o[j].serial;
+        if (dup) continue;
+        if (g_nbcp == BCP_PEND) { RED_ONCE(168, "compressed alias: more than %d sides written in one pass; ser=%llu is not copied into its other side", BCP_PEND, (unsigned long long)t->serial); return; }
+        g_bcp_pend[g_nbcp][0] = *t; g_bcp_pend[g_nbcp++][1] = o[j];
+    }
 }
 static void bcp_flush(void) {
     int n = g_nbcp; g_nbcp = 0;
@@ -19887,7 +19959,7 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     if (!dt || !c->src || c->src->d.target == 2 || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT) || mtl_fmt_block(s.pixelFormat) || dz0) return 0;
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != 1 || c->sr.width <= 0 || c->sr.height <= 0 || c->sr.xoffset < 0 || c->sr.yoffset < 0
         || c->dr.xoffset < 0 || c->dr.yoffset < 0) return 0;
-    if (bcp_kind(dt) <= 0 || !bcp_find(dt, &o) || bcp_have(dt)) return 0;   // an uncompressed side with a texture takes the copy, and its pair follows (bcp_after)
+    if (bcp_kind(dt) <= 0 || !bcp_find(dt, &o) || bcp_kind(&o) > 0 || bcp_have(dt)) return 0;   // an uncompressed side with a texture takes the copy, and its pair follows (bcp_after)
     id<MTLTexture> bc = tex_mtl_replay(&o); while (bc.parentTexture) bc = bc.parentTexture;
     bcp_geo g;
     if (!bc || !bcp_geom(s, sl, (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height, bc, dl, (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset, &g)
@@ -20804,6 +20876,10 @@ static id<MTLRenderPipelineState> g_blit_pso; static MTLPixelFormat g_blit_fmt;
 static id<MTLSamplerState> g_blit_samp;
 static uint64_t g_present_n;
 uint64_t mtl_present_count(void) { return g_present_n; }   // Actual present count (heat attribution DM_HEAT computes the present frame rate)
+static fps_tally g_fps_tally;   // the frame-rate counter's: drawables the presented callback saw on screen (present_now)
+void mtl_shown_counts(uint64_t *shown, uint64_t *generated) {   // the Mac's frame-rate counter (front_mac.m): frames on screen so far, of those frame generation's
+    *shown = atomic_load_explicit(&g_fps_tally.shown, memory_order_relaxed); *generated = atomic_load_explicit(&g_fps_tally.generated, memory_order_relaxed);
+}
 void mtl_res_snapshot(mtl_res_count *out) {
     memset(out, 0, sizeof *out);
     out->pso = g_pso.n;
@@ -20890,6 +20966,7 @@ void dm_gfx_shot_at(long k, const char *path) {
 // Without it, a window the game crops (nvnWindowSetCrop) is captured the same way at the window texture's own size: what is outside the crop is never presented and holds
 // whatever the texture held before (Bastion crops its 1920x1080 window textures to 1600x900; the strip outside was black in some runs and purple in others, which regress.py
 // took for a rendering change). An uncropped window is read as it is, so its shots are the texture's own pixels
+int vi_hdr_native_white(void);
 static void shot(id<MTLTexture> src, const char *path, int screen, const int crop[4]) {
     static int out_w = -1, out_h;
     if (out_w < 0) {
@@ -20909,9 +20986,13 @@ static void shot(id<MTLTexture> src, const char *path, int screen, const int cro
         else { id<MTLCommandBuffer> cb = q_cb(); if (!present_encode(cb, src, out, crop)) return; [cb commit]; [cb waitUntilCompleted]; }
         read = out;
     }
-    if (read.pixelFormat != MTLPixelFormatRGBA8Unorm && read.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB &&
+    // A game's HDR picture (native HDR: RGBA16Float, linear, 1.0 the SDR white the game was told) is read as half floats; the log gives its luminance (the share above SDR
+    // white and the brightest values, which show the game's own peak) and the PNG holds it clipped at SDR white and encoded as sRGB
+    int pqw = read.pixelFormat == MTLPixelFormatRGB10A2Unorm ? vi_hdr_native_white() : 0;   // a native-HDR game's HDR10 picture (PQ, BT.2020; its paper white as SDR white)
+    int hdr = read.pixelFormat == MTLPixelFormatRGBA16Float || pqw > 0;
+    if (!hdr && read.pixelFormat != MTLPixelFormatRGBA8Unorm && read.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB &&
         read.pixelFormat != MTLPixelFormatBGRA8Unorm && read.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) { MLOG("[RED] screenshot does not support format %lu", (unsigned long)read.pixelFormat); return; }
-    size_t w = read.width, h = read.height, row = w * 4;
+    size_t w = read.width, h = read.height, row = w * (read.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : 4);
     id<MTLBuffer> buf = [g_dev newBufferWithLength:row * h options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb();
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
@@ -20922,7 +21003,32 @@ static void shot(id<MTLTexture> src, const char *path, int screen, const int cro
     if (screen && read == src && atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) {   // lower-left origin: the window image is stored bottom-up (see g_origin_ll)
         uint8_t *p = buf.contents, *tmp = malloc(row);
         if (tmp) { for (size_t y = 0; y < h / 2; y++) { memcpy(tmp, p + y * row, row); memcpy(p + y * row, p + (h - 1 - y) * row, row); memcpy(p + (h - 1 - y) * row, tmp, row); } free(tmp); } }
-    int bgra = read.pixelFormat == MTLPixelFormatBGRA8Unorm || read.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+    if (hdr) {   // half floats to luminance statistics and 8-bit sRGB in place (row shrinks to 4 bytes a pixel)
+        const __fp16 *f = buf.contents; const uint32_t *q = buf.contents; uint8_t *o = buf.contents; size_t n = w * h, above = 0; static uint32_t hist[4096];
+        memset(hist, 0, sizeof hist); double sum = 0, mx = 0;
+        for (size_t i = 0; i < n; i++) {
+            float r, g, bl;
+            if (pqw) {   // RGB10A2: R in bits 0-9; PQ to nits, BT.2020 to BT.709, over the paper white
+                float c[3];
+                for (int k = 0; k < 3; k++) {
+                    float e = ((q[i] >> (10 * k)) & 1023) / 1023.0f, pe = powf(e, 1 / 78.84375f);
+                    c[k] = powf(fmaxf(pe - 0.8359375f, 0) / (18.8515625f - 18.6875f * pe), 1 / 0.1593017578125f) * 10000.0f / (float)pqw;
+                }
+                r = 1.6605f * c[0] - 0.5876f * c[1] - 0.0728f * c[2]; g = -0.1246f * c[0] + 1.1329f * c[1] - 0.0083f * c[2]; bl = -0.0182f * c[0] - 0.1006f * c[1] + 1.1187f * c[2];
+            } else { r = f[i * 4]; g = f[i * 4 + 1]; bl = f[i * 4 + 2]; }
+            double y = 0.2126 * r + 0.7152 * g + 0.0722 * bl; if (!(y > 0)) y = 0;
+            sum += y; if (y > mx) mx = y; if (y > 1.0) above++;
+            hist[y >= 16 ? 4095 : (int)(y * 256)]++;
+            float c[3] = {r, g, bl}; uint8_t e[3];
+            for (int k = 0; k < 3; k++) { float v = c[k] > 0 ? (c[k] < 1 ? c[k] : 1) : 0; v = v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f; e[k] = (uint8_t)(v * 255 + 0.5f); }
+            o[i * 4] = e[0]; o[i * 4 + 1] = e[1]; o[i * 4 + 2] = e[2]; o[i * 4 + 3] = 255;
+        }
+        size_t acc = 0; double p50 = 0, p99 = 0; int got50 = 0;
+        for (int i = 0; i < 4096; i++) { acc += hist[i]; if (!got50 && acc >= n / 2) { p50 = i / 256.0; got50 = 1; } if (acc >= n - n / 100) { p99 = i / 256.0; break; } }
+        MLOG("screenshot HDR picture: luminance mean %.3f, median %.3f, 99th percentile %.3f, max %.3f (1.0 = SDR white), %.2f %% above SDR white", n ? sum / n : 0, p50, p99, mx, n ? 100.0 * above / n : 0);
+        row = w * 4;
+    }
+    int bgra = !hdr && (read.pixelFormat == MTLPixelFormatBGRA8Unorm || read.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGBitmapInfo bi = bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
     CGContextRef ctx = CGBitmapContextCreate(buf.contents, w, h, 8, row, cs, bi);
@@ -21195,17 +21301,44 @@ int mtl_display_hz(void) {
 }
 static _Atomic uint64_t g_present_stall_ns;   // For unit tests: an extra pause before each present on the present thread (simulating a drawable that stays unavailable)
 void mtl_present_test_stall(uint64_t ns) { g_present_stall_ns = ns; }
-static void present_pipeline(MTLPixelFormat format) {
-    if (!g_blit_pso || g_blit_fmt != format) {
+// Auto-HDR: a drawable in half floats is the front end's HDR layer (front_mac.m hdr_apply: extended linear sRGB on a screen with HDR on), and the present shader
+// decodes the game's SDR picture and lifts its highlights up to this peak (present.metal hdr_lift): the screen's current headroom (front_hdr_headroom), at most DM_HDR_PEAK
+// times SDR white (2.5 by default: white menus and text reach it too, and 4 on a 4.2-headroom Dell glared), in quarter steps so a brightness change does not rebuild the
+// pipeline every frame. 0 for every other format: the SDR shader, the bytes as they are
+__attribute__((weak)) double front_hdr_headroom(void) { return 0; }   // front_mac.m; front_ios.m and the graphics unit tests have no HDR layer
+static float present_hdr_peak(MTLPixelFormat f) {
+    if (f != MTLPixelFormatRGBA16Float) return 0;
+    static double cap = -1; if (cap < 0) { const char *e = getenv("DM_HDR_PEAK"); cap = e ? atof(e) : 2.5; if (cap < 1) cap = 1; }
+    double h = front_hdr_headroom(), p = fmin(h > 1 ? h : 1, cap);
+    return (float)(round(p * 4) / 4);
+}
+static float g_blit_peak = -1, g_blit_pq = -1;
+// Native HDR (hle_vi.c vi_hdr_native): the game's own HDR10 picture, its paper white in nits (0: not an HDR10 source); on the HDR layer its peak is the screen's headroom
+__attribute__((weak)) int vi_hdr_native_white(void) { return 0; }   // hle_vi.c; the graphics unit tests have none
+static void present_pipeline(MTLPixelFormat format, MTLPixelFormat src) {
+    float pq = src == MTLPixelFormatRGB10A2Unorm ? (float)vi_hdr_native_white() : 0;
+    float peak = present_hdr_peak(format);
+    if (pq > 0 && peak > 0) { double h = front_hdr_headroom(); peak = (float)(round((h > 1 ? h : 1) * 4) / 4); }
+    if (!g_blit_pso || g_blit_fmt != format || g_blit_peak != peak || g_blit_pq != pq) {
         NSError *e = nil;
         id<MTLLibrary> lib = host_lib("present", &e);
         if (!lib) MDIE("present shader compile failed %s", e.localizedDescription.UTF8String);
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        // A function with a function constant takes its values even when none is set (SDR: hdr_peak left undefined): one made by name alone failed Metal's pipeline
+        // validation and aborted every game on an SDR screen
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        if (peak > 0) [cv setConstantValue:&peak type:MTLDataTypeFloat atIndex:0];
+        if (pq > 0) [cv setConstantValue:&pq type:MTLDataTypeFloat atIndex:1];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs" constantValues:cv error:&e];
+        if (!pd.fragmentFunction) MDIE("present shader specialisation failed %s", e.localizedDescription.UTF8String);
         pd.colorAttachments[0].pixelFormat = format;
         g_blit_pso = dev_rps(pd, &e);
         if (!g_blit_pso) MDIE("present pipeline failed %s", e.localizedDescription.UTF8String);
-        g_blit_fmt = format;
+        if (peak != g_blit_peak && (peak > 0 || g_blit_peak > 0))
+            MLOG("present: %s", peak > 0 ? [NSString stringWithFormat:@"HDR, the game's highlights lifted to %.2f times SDR white (screen headroom %.2f, DM_HDR_PEAK caps)", peak, front_hdr_headroom()].UTF8String : "SDR");
+        if (pq != g_blit_pq && pq > 0) MLOG("present: the game's HDR10 picture (PQ, BT.2020), its %.0f-nit white as SDR white, up to %.2f times it on this screen", pq, peak > 0 ? peak : 1.0);
+        g_blit_fmt = format; g_blit_peak = peak; g_blit_pq = pq;
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
         g_blit_samp = [g_dev newSamplerStateWithDescriptor:sd];
     }
@@ -21306,7 +21439,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     if (memcmp(meta, last_crop, sizeof meta)) { memcpy(last_crop, meta, sizeof meta);
         MLOG("present crop: source texture %lux%lu, valid %lu,%lu %lux%lu → target %lux%lu", (unsigned long)src.width, (unsigned long)src.height,
              (unsigned long)cx, (unsigned long)cy, (unsigned long)cw, (unsigned long)ch, (unsigned long)dst.width, (unsigned long)dst.height); }
-    present_pipeline(dst.pixelFormat);
+    present_pipeline(dst.pixelFormat, src.pixelFormat);
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     static double last_vp[4];   // Log one line when the viewport changes (used by the real-device screen-level acceptance screen_check.py to check the aspect ratio)
@@ -21337,17 +21470,41 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; uint64_t made_at, in_place_n, direct_n; int made; NSUInteger refused[6]; } fx_state;
 static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
 static id<MTL4Compiler> g_fx_comp;
-static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
-static int fx_mode(void) {
-    if (g_fx_mode >= 0) return g_fx_mode;
-    const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
-    if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
-    else if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) v = 0;
-    else if (e && *e) MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx or off; keeping %s", e, v ? "metalfx" : "off");
-    if (v && !(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = 0; }
-    MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
-    return g_fx_mode = v;
+// The choice can change while the game runs (dm_present_upscale_set: the in-game menu, the Mac's Performance menu): each present reads it once (fx_encode), so the next present takes
+// it whole. The scaler holds no history: its state (made per size and format on first use) stays for the way back, and bilinear presents need none
+static _Atomic int g_fx_mode = -1;   // 1 = metalfx, 0 = off: the start value, then the player's choice (dm_present_upscale_set); 2 and up: a DM_AB switch mode (DM_PRESENT_UPSCALE=ab); -1 = not read yet
+static int mfx_spatial_able(void) {   // this GPU has Metal 4's MetalFX spatial scaler, which both MetalFX paths (the present's, the game's upscaler's) need; unknown before the device
+    static _Atomic int v = -1; int a = atomic_load(&v);
+    if (a < 0 && g_dev) { a = g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]; atomic_store(&v, a); }
+    return a > 0;
 }
+static int fx_mode(void) {
+    int m = atomic_load(&g_fx_mode);
+    if (m < 0) {
+        const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
+        if (e && !strncmp(e, "ab", 2)) v = sw_mode("DM_PRESENT_UPSCALE", 0);   // alternated with the DM_AB phases (measurement)
+        else if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
+        else if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) v = 0;
+        else if (e && *e) MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx, off or ab; keeping off", e);
+        if (v && !mfx_spatial_able()) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = 0; }
+        MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v >= 2 ? "metalfx in the DM_AB phases the switch is on in, bilinear in the others" : v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
+        int was = -1; m = atomic_compare_exchange_strong(&g_fx_mode, &was, v) ? v : was;   // a choice made meanwhile stands
+    }
+    return m >= 2 ? sw_on(m) : m;
+}
+// The present's upscaling while the game runs: "metalfx" or "off", from the next present on (it ends DM_PRESENT_UPSCALE=ab's alternation); 1 = taken, 0 = refused (logged)
+int dm_present_upscale_set(const char *value) {
+    int v = value && !strcmp(value, "metalfx") ? 1 : value && !strcmp(value, "off") ? 0 : -1;
+    if (v < 0) { MLOG("[RED] present upscaling %s refused: metalfx or off", value ? value : "(none)"); return 0; }
+    if (v && !mfx_spatial_able()) { MLOG("[RED] present upscaling metalfx refused: this GPU has no Metal 4 MetalFX spatial scaler"); return 0; }
+    (void)fx_mode();   // the start value read first, so it cannot replace the choice
+    if (atomic_exchange(&g_fx_mode, v) >= 2) sw_note("DM_PRESENT_UPSCALE", v);
+    MLOG("present upscaling: %s from the next present (changed while the game runs)", v ? "metalfx" : "off, bilinear");
+    return 1;
+}
+void dm_gfx_present_upscale(int on) { (void)dm_present_upscale_set(on ? "metalfx" : "off"); }
+// 1 metalfx / 0 bilinear in force now, so a menu can offer the choice; -1 when this GPU has no Metal 4 MetalFX spatial scaler (nothing to choose)
+int dm_present_upscale_live(void) { return mfx_spatial_able() ? fx_mode() : -1; }
 // MetalFX scales the content (cw x ch) to its rectangle on the canvas (vp) when the rectangle is at least as large in both directions and larger in one
 static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
     NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
@@ -21426,15 +21583,46 @@ enum { UP_MFX_SCALERS = 8 };   // dynamic resolution moves the input, and a form
 static up_mfx_scaler g_up_mfx[UP_MFX_SCALERS]; static uint64_t g_up_mfx_use;
 static uint64_t g_up_mfx_n, g_up_mfx_kept, g_up_mfx_straight[2];   // dispatches drawn by MetalFX, dispatches of a named shader left to it, of the drawn: input and output that were the game's own textures
 void mtl_up_mfx_stats(uint64_t *n, uint64_t *kept) { *n = g_up_mfx_n; *kept = g_up_mfx_kept; }
-static int up_mfx_on(void) {
-    static int v = -1;
-    if (v >= 0) return v;
-    const char *e = getenv("DM_UPSCALER"); v = e && !strcmp(e, "metalfx");
-    if (e && *e && strcmp(e, "metalfx") && strcmp(e, "game")) MLOG("[RED] DM_UPSCALER=%s: metalfx or game; keeping the game's", e);
-    if (v && !(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("upscaler: this GPU has no Metal 4 MetalFX spatial scaler; the game's own upscaler draws"); v = 0; }
-    if (v) MLOG("upscaler (DM_UPSCALER): metalfx, the game's upscaler shaders (%d, from the shader map) are drawn by MetalFX's spatial scaler", DM_GAME_UPSCALER_N);
-    return v;
+// The choice can change while the game runs (dm_upscaler_set: the in-game menu, the Mac's Performance menu; DM_UPSCALER is the start value, or ab for the DM_AB phases). The replay
+// takes it as a frame begins (up_mfx_frame, from mtl_set_frame) and keeps it for the whole frame, so every dispatch of a frame sees one choice. Nothing keeps history to reset:
+// MetalFX's spatial scaler has none (its scalers, made on first use per size and format, stay for the way back), and the game's own shaders run as they always did
+static _Atomic int g_up_want = -1;   // 1 metalfx, 0 game: the start value, then the player's choice; 2 and up: a DM_AB switch mode (DM_UPSCALER=ab); -1 = not read yet
+static int g_up_cur = -1;            // replay thread: the choice in force for this frame
+static int up_mfx_want(void) {
+    int m = atomic_load(&g_up_want);
+    if (m < 0) {
+        const char *e = getenv("DM_UPSCALER"); int v = 0;
+        if (e && !strncmp(e, "ab", 2)) v = sw_mode("DM_UPSCALER", 0);   // alternated with the DM_AB phases (measurement)
+        else if (e && !strcmp(e, "metalfx")) v = 1;
+        else if (e && *e && strcmp(e, "game")) MLOG("[RED] DM_UPSCALER=%s: metalfx, game or ab; keeping the game's", e);
+        if (v && !mfx_spatial_able()) { MLOG("upscaler: this GPU has no Metal 4 MetalFX spatial scaler; the game's own upscaler draws"); v = 0; }
+        if (v) MLOG("upscaler (DM_UPSCALER): metalfx%s, the game's upscaler shaders (%d, from the shader map) are drawn by MetalFX's spatial scaler", v >= 2 ? " in the DM_AB phases the switch is on in" : "", DM_GAME_UPSCALER_N);
+        int was = -1; m = atomic_compare_exchange_strong(&g_up_want, &was, v) ? v : was;   // a choice made meanwhile stands
+    }
+    return m >= 2 ? sw_on(m) : m;
 }
+static int up_mfx_on(void) { if (g_up_cur < 0) g_up_cur = up_mfx_want(); return g_up_cur; }
+static void up_mfx_frame(uint64_t f) {   // frame f begins (mtl_set_frame, the replay thread): the choice for this frame
+    if (!DM_GAME_UPSCALER_N || !g_dev) return;   // no device yet: MetalFX's support unknown, the start value not settled
+    int w = up_mfx_want();
+    if (g_up_cur < 0) { g_up_cur = w; return; }
+    if (w == g_up_cur) return;
+    g_up_cur = w;
+    MLOG("upscaler: %s from frame %llu", w ? "MetalFX draws the game's upscaler" : "the game's own upscaler draws", (unsigned long long)f);
+}
+// The game's upscaler while the game runs: "metalfx" or "game", from the next frame on (it ends DM_UPSCALER=ab's alternation); 1 = taken, 0 = refused (logged)
+int dm_upscaler_set(const char *value) {
+    int v = value && !strcmp(value, "metalfx") ? 1 : value && !strcmp(value, "game") ? 0 : -1;
+    if (v < 0) { MLOG("[RED] upscaler %s refused: metalfx or game", value ? value : "(none)"); return 0; }
+    if (!DM_GAME_UPSCALER_N) { MLOG("[RED] upscaler %s refused: the game's shader map names no upscaler shaders", value); return 0; }
+    if (v && !mfx_spatial_able()) { MLOG("[RED] upscaler metalfx refused: this GPU has no Metal 4 MetalFX spatial scaler"); return 0; }
+    (void)up_mfx_want();   // the start value read first, so it cannot replace the choice
+    if (atomic_exchange(&g_up_want, v) >= 2) sw_note("DM_UPSCALER", v);
+    MLOG("upscaler: %s from the next frame (changed while the game runs)", v ? "MetalFX draws the game's upscaler" : "the game's own upscaler draws");
+    return 1;
+}
+// 1 metalfx / 0 game chosen now, so a menu can offer the choice; -1 when there is none (no upscaler shaders in the game's shader map, or no Metal 4 MetalFX spatial scaler)
+int dm_upscaler_live(void) { return DM_GAME_UPSCALER_N && mfx_spatial_able() ? up_mfx_want() : -1; }
 // The colour a variant of the network takes and writes, from the sRGB curves in its code (their constants are immediates, whole bytes in the code). The variants differ inside a pack, so this is the shader's and not the game's:
 // Bananza's all encode linear input (0.0031308, 1 / 2.4 as floats) and come in threes: no decode at the end (the output stays encoded), a decode clamped to 0-1, a decode up to 128. Splatoon Raiders' all read colour that is encoded
 // already and come in twos: no decode, a decode clamped to 0-1 (as half floats: 0.04045, 2.4 and 1 / 12.92 rounded to 0.0404358, 2.3984375 and 0.0774536). Only the variants with linear output are drawn, in these two shapes; a variant
@@ -21491,20 +21679,17 @@ static int up_mfx_named(NvShader *cs) {
     for (const char *k = DM_GAME_UPSCALER_KEYS; *k; k += k[16] == ',' ? 17 : 16) if (!strncmp(k, cs->key, 16)) return 1;
     return 0;
 }
-static void up_mfx_read_color(NvShader *cs, const NVNshaderData *sd) {
-    if (cs->up_color || !DM_GAME_UPSCALER_N || !up_mfx_on() || !up_mfx_named(cs)) return;
+static void up_mfx_read_color(NvShader *cs, const NVNshaderData *sd) {   // whatever the choice now: it can change to MetalFX while the game runs
+    if (cs->up_color || !DM_GAME_UPSCALER_N || !mfx_spatial_able() || !up_mfx_named(cs)) return;
     uint32_t nctl, ncode = 0; if (sd->control) nvn_ctl_lens(sd->control, &nctl, &ncode);
     cs->up_color = sd->data && ncode && ncode < (1u << 24) ? up_mfx_color((const void *)(uintptr_t)sd->data, ncode) : UP_COLOR_KEEP;
     MLOG("upscaler %s: %s", cs->key, cs->up_color == UP_COLOR_LINEAR ? "linear input and output, MetalFX in HDR mode" : cs->up_color == UP_COLOR_SRGB ? "sRGB-encoded input, linear output, MetalFX in perceptual mode" :
                             cs->up_color == UP_COLOR_ROOT ? "square-rooted input, linear output (the shader squares): squared into linear, then MetalFX in HDR mode" : "neither of the colour shapes MetalFX draws; the game's shader runs");
 }
-// Whether cs is one of the game's upscaler shaders, the player chose MetalFX and its colour is one MetalFX draws
+// Whether cs is one of the game's upscaler shaders whose colour is one MetalFX draws (decided once) and MetalFX draws the game's upscaler in this frame (up_mfx_on)
 static int up_mfx_wanted(NvShader *cs) {
-    if (cs->up_mfx) return cs->up_mfx == 1;
-    cs->up_mfx = 2;
-    if (!DM_GAME_UPSCALER_N || !up_mfx_on()) return 0;
-    if (up_mfx_named(cs) && (cs->up_color == UP_COLOR_LINEAR || cs->up_color == UP_COLOR_SRGB || cs->up_color == UP_COLOR_ROOT)) cs->up_mfx = 1;
-    return cs->up_mfx == 1;
+    if (!cs->up_mfx) cs->up_mfx = DM_GAME_UPSCALER_N && up_mfx_named(cs) && (cs->up_color == UP_COLOR_LINEAR || cs->up_color == UP_COLOR_SRGB || cs->up_color == UP_COLOR_ROOT) ? 1 : 2;
+    return cs->up_mfx == 1 && up_mfx_on();
 }
 // The scaler for these sizes, colour (sRGB input: perceptual mode) and formats: cf, the colour texture's, and of, the output's; NULL when MetalFX made none (remembered)
 static up_mfx_scaler *up_mfx_scaler_for(NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, int srgb, MTLPixelFormat cf, MTLPixelFormat of) {
@@ -21636,14 +21821,16 @@ static int up_mfx_encode(NvShader *cs) {
 // (fx: the scaler state to use, nil = bilinear). uvb: the pass's crop constants (one buffer per present allocator, written by the CPU)
 static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
-    present_pipeline(dst.pixelFormat);
+    present_pipeline(dst.pixelFormat, src.pixelFormat);
     double dw = dst.width, dh = dst.height;
     MTLViewport vp = present_fit(src, crop, r, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = atomic_load_explicit(&g_origin_ll, memory_order_relaxed), wrote = 0;
     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }
     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode)
-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, dst.pixelFormat, fx == &g_fx_present, direct_ok && full && !flipped ? dst : nil, &wrote) : nil;
+    // HDR (a half-float drawable): MetalFX scales the SDR bytes into a texture of its own, and the present pass decodes and lifts them; it never writes the drawable itself
+    int hdr = dst.pixelFormat == MTLPixelFormatRGBA16Float;
+    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, hdr ? MTLPixelFormatBGRA8Unorm : dst.pixelFormat, fx == &g_fx_present, direct_ok && full && !flipped && !hdr ? dst : nil, &wrote) : nil;
     if (wrote) return PRESENT_METALFX;
     if (up && fx == &g_fx_present) { static int once; if (!once++)
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
@@ -21790,7 +21977,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #if TARGET_OS_OSX
     if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
 #endif
-    present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
+    present_pipeline(layer.pixelFormat, src.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
@@ -21847,6 +22034,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     uint64_t pn = ticket;   // Record the present time by the game's present sequence number (ticket number): hle's present statistics are taken by "the game's nth present"; in the display link path the actual present count != the game's present count (old frames get merged and dropped)
     [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
         CFTimeInterval tt = d.presentedTime;
+        fps_tally_presented(&g_fps_tally, tt, 0);   // the frame-rate counter: on screen (a discarded drawable reports 0)
         nvn_present_history_put(&g_present_history, pn, tt > 0 ? tt : -1);
         pres_seen(pn, tt);
     }];

@@ -79,7 +79,11 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
 	$(B)/t_ctrl_prompt
+	$(B)/t_audio_route
+	$(B)/t_notch_follow
 	$(B)/t_motion_pro
+	$(B)/t_pad_battery
+	$(B)/t_pad_layout_env
 	$(B)/t_motion_pro_mac
 	$(B)/t_jc1
 	TMPDIR="$(abspath $(B))" $(B)/t_hid
@@ -88,10 +92,12 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_pad_hid_mac
 	$(B)/t_pad_pro
 	$(B)/t_switch2
+	$(B)/t_switch2_ops
 	$(B)/t_haptics
 	$(B)/t_haptics_apple
 	$(B)/t_front_role
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
+	$(B)/t_exefs
 	$(B)/t_nro
 	$(B)/t_symbols
 	$(B)/t_gates
@@ -150,6 +156,10 @@ nro: $(B)/t_nro
 # the cheat engine (hle_cheats.c, compiled into the test with stubs for the loader, the heap and the keys)
 $(B)/t_cheats: t_cheats.c ../hle_cheats.c ../code_write.h ../dm.h ../dm_input.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_cheats.c
+# the exefs patch formats of mods (hle_exefs.c's parsers: IPS, IPS32, pchtxt, build ID names)
+run: $(B)/t_exefs
+$(B)/t_exefs: t_exefs.c ../hle_exefs.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_exefs.c
 .PHONY: cheats
 cheats: $(B)/t_cheats
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats
@@ -233,6 +243,20 @@ audio-live: $(B)/t_audio_live   # real output on DM_AUDIO_DEVICE: not in `run`
 audio-device: $(B)/t_audio_device
 	$(B)/t_audio_device
 run: audio-device
+# The spatial stages offline (real AudioToolbox, no output unit, nothing played): AUSpatialMixer's formats, level and pull through the host's queue
+$(B)/t_audio_spatial: t_audio_spatial.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../audio_route.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_audio_spatial.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+.PHONY: audio-spatial
+audio-spatial: $(B)/t_audio_spatial
+	$(B)/t_audio_spatial
+run: audio-spatial
+# The system renderer's set-up and enqueue with the real AVFoundation, its clock never started (nothing played)
+$(B)/t_audio_sbar: t_audio_sbar.m ../audio_spatial_mac.m ../audio_sbar.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_audio_sbar.m ../audio_spatial_mac.m -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreAudio
+.PHONY: audio-sbar
+audio-sbar: $(B)/t_audio_sbar
+	$(B)/t_audio_sbar
+run: audio-sbar
 $(B)/t_audio_spsc_tsan: t_audio_spsc.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -O1 -fsanitize=thread -Wno-unused-function -I.. $(GINC) -o $@ t_audio_spsc.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
 $(B)/t_audio_input: t_audio_input.c ../audio_input.c ../audio_input.h | $(B)
@@ -241,6 +265,12 @@ $(B)/t_audio_input: t_audio_input.c ../audio_input.c ../audio_input.h | $(B)
 audio-input: $(B)/t_audio_input
 	$(B)/t_audio_input
 run: audio-input
+$(B)/t_audio_input_file: t_audio_input_file.c ../audio_input_file.c ../audio_input_file.h ../audio_input.c ../audio_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_audio_input_file.c ../audio_input_file.c ../audio_input.c -framework AudioToolbox -framework CoreFoundation
+.PHONY: audio-input-file
+audio-input-file: $(B)/t_audio_input_file
+	TMPDIR="$(abspath $(B))" $(B)/t_audio_input_file
+run: audio-input-file
 $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_dualsense_mic.c ../dualsense_mic_mac.c
 .PHONY: dualsense-mic
@@ -345,6 +375,12 @@ $(B)/t_home_quit_mac: t_home_quit_mac.m ../home_quit_mac.h | $(B)
 run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_ctrl_prompt.c
+run: $(B)/t_audio_route
+$(B)/t_audio_route: t_audio_route.c ../audio_route.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I.. -o $@ t_audio_route.c
+run: $(B)/t_notch_follow
+$(B)/t_notch_follow: t_notch_follow.c ../notch_follow.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I.. -o $@ t_notch_follow.c
 run: $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_pad_hid_mac $(B)/t_jc1
 $(B)/t_jc1: t_jc1.c ../pad_jc1.h ../pad_pro.h ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_jc1.c
@@ -354,6 +390,14 @@ $(B)/t_pad_hid_mac: t_pad_hid_mac.m ../pad_hid_mac.h ../pad_hid.h ../pad_pro.h .
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid_mac.m -framework Foundation -framework GameController -framework IOKit
 $(B)/t_motion_pro_mac: t_motion_pro_mac.m ../motion_pro_mac.h ../motion_pro.h ../pad_pro.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_motion_pro_mac.m -framework Foundation -framework GameController -framework IOKit
+# the frame-rate counter's count and rate (fps_meter.h: nvn_mtl.m's presented callbacks, front_mac.m's reading)
+# run as a prerequisite of run (before its recipe), so upstream's run recipe carries no line of this series
+.PHONY: check_fps_meter
+run: check_fps_meter
+check_fps_meter: $(B)/t_fps_meter
+	$(B)/t_fps_meter
+$(B)/t_fps_meter: t_fps_meter.c ../fps_meter.h | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. -o $@ t_fps_meter.c
 $(B)/t_hid: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../dm_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c ../hle_bigstack.c
 $(B)/t_hid_tsan: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../dm_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -559,6 +603,9 @@ $(B)/t_pad_pro: t_pad_pro.c ../pad_pro.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_pro.c
 $(B)/t_switch2: t_switch2.c ../switch2_proto.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_switch2.c
+run: $(B)/t_switch2_ops
+$(B)/t_switch2_ops: t_switch2_ops.m ../switch2_ops_apple.m ../switch2_ops_apple.h ../switch2_proto.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_switch2_ops.m ../switch2_ops_apple.m -framework Foundation
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.
@@ -569,5 +616,12 @@ coverage:
 	rm -rf $(B)/cov/prof
 	LLVM_PROFILE_FILE="$(call cov_profile,$(B)/cov)" $(MAKE) -i B=$(B)/cov SAN="$(COV_FLAGS)" run
 	@$(call cov_export,$(B)/cov)
+run: $(B)/t_pad_battery
+$(B)/t_pad_battery: t_pad_battery.c ../pad_battery.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -o $@ t_pad_battery.c
 # loader.c includes the frame step's header (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 $(B)/t_symbols $(B)/t_nro: ../../gfx/nvn/nvn_fstep.h
+
+run: $(B)/t_pad_layout_env
+$(B)/t_pad_layout_env: t_pad_layout_env.c ../pad_layout_env.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -o $@ t_pad_layout_env.c

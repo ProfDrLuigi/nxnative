@@ -139,6 +139,13 @@ static inline void dm_applet_leave_(const char *const *name) { (void)name; dm_ap
 // Audio pause / resume following the lifecycle (called by the front end on going to background / returning to foreground)
 extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_hz() != 0, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped; NULL when the build has none
 extern int dm_fps_step_max;   // loader.c: the largest step the frame step stubs give the game (patch_nso.py ctx.step_max; 0 = FSTEP_MAX)
+int dm_fps_target_live(void);   // loader.c: the frame rate target in force (30 / 40 / 60) when the running game takes a change at once (a state page the host steps, no engine limiter the host writes), else 0
+int dm_fps_target_set(int fps);   // loader.c: 30 or 60 (40 on FRAME_STEP_120) into the state page while the game runs; 1 = taken, 0 = refused (logged)
+int dm_fps_lock_engine(void);   // hle_fpslock.c: the host writes fps_target into an engine frame limit of this main
+int dm_present_upscale_live(void);   // nvn_mtl.m: the present's upscaling in force, 1 MetalFX / 0 bilinear (DM_PRESENT_UPSCALE); -1 when the GPU has no Metal 4 MetalFX spatial scaler
+int dm_present_upscale_set(const char *value);   // nvn_mtl.m: "metalfx" or "off" from the next present on, while the game runs; 1 = taken, 0 = refused (logged)
+int dm_upscaler_live(void);   // nvn_mtl.m: the game's upscaler chosen now, 1 MetalFX / 0 the game's own (DM_UPSCALER); -1 when the game has none or the GPU no Metal 4 MetalFX spatial scaler
+int dm_upscaler_set(const char *value);   // nvn_mtl.m: "metalfx" or "game" from the next frame on, while the game runs; 1 = taken, 0 = refused (logged)
 int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing (the fastest video decoder that handed out a picture in the last half second), 0 when none: the frame step follows it
 void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none
 void dm_movie_stopped(const void *dec);   // hle_movie.c: dec was stopped or destroyed: its movie ends now
@@ -152,8 +159,8 @@ void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnit
 typedef struct { void *next; void *ptr; uint64_t cap, size, offset; } aout_buf;   // next, data, buffer_size, data_size, data_offset
 _Static_assert(sizeof(aout_buf) == 40 && offsetof(aout_buf, ptr) == 0x08 && offsetof(aout_buf, cap) == 0x10 && offsetof(aout_buf, size) == 0x18 && offsetof(aout_buf, offset) == 0x20,
                "nn::audio::AudioOutBuffer layout");
-void dm_audio_route_changed(void);   // the output route changed: update channel layout and watch for stalled callbacks (hle_audio.c)
-int dm_audio_output_channels(void);   // the output route: 6 on a Mac device whose preferred speaker layout maps surround (5.0 / 5.1+) onto its outputs (iOS: six session channels), else 2 (hle_audio.c); reads the device on a host stack
+void dm_audio_route_changed(void);   // the output route changed: recreate units whose route-dependent channel count changed (hle_audio.c)
+int dm_audio_output_channels(void);   // the channels the game is told on the output route: 6 when the device takes six, or a spatial path renders 5.1 for it (audio_route.h), else 2 (hle_audio.c); reads the device on a host stack
 int dm_audio_route(void);             // cached route, initialized on the calling host stack (hle_audio.c)
 // In-process DeviceSink PCM: L R C LFE Ls Rs, followed by the stereo fold made before clamping/resampling.
 // Both representations stay queued together; a device route change selects one without losing the original mix.
