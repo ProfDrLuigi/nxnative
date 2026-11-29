@@ -378,16 +378,30 @@ static void lock_handoff(uint64_t addr) {
     st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
     wake(w, 0);
 }
+// OoT 1.1.1's SDK 22.2.8 uses small thread ID tags in locks at these SDK SVC gates.
+// Preserve the address wait at the verified gates when the word carries such a tag.
+static int ocarina_legacy_lock_site(uint64_t return_address, uintptr_t gate_offset) {
+    if (strcmp(DM_GAME_ID, "0400486024DEC000")) return 0;
+    const module_t *sdk = module_of((const void *)(uintptr_t)return_address);
+    return sdk && !strcmp(sdk->name, "sdk") && !strcmp(sdk->build_id, "1643a838814f9c10c696f930ed681e7f")
+           && return_address == (uint64_t)sdk->base + gate_offset;
+}
+
+static int legacy_lock_tag(uint32_t owner) { return owner != 0 && owner < 0x1000; }
+
 // Make t take the lock at addr: if free, it gets it directly and is woken, otherwise set the waiters bit and turn into a lock wait (holding G).
 // Returns 0, or the word before the bit was set when its owner handle names no thread: Horizon (KConditionVariable::SignalImpl) sets the bit, then waits only behind
 // the thread the old word names, and ends the wait with InvalidState when there is none. The host used to make t a lock waiter behind no thread
-static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
+static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag, int legacy_lock) {
     uint32_t v = ld32(addr);
     for (;;) {
         if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return 0; } continue; }
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
-    if (!h_peek(v & ~WAITERS_BIT, O_THREAD)) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
+    uint32_t owner = v & ~WAITERS_BIT;   // The pseudo handle has the waiters bit set, so it cannot appear here.
+    if (!h_peek(owner, O_THREAD) && !(legacy_lock && legacy_lock_tag(owner))) {
+        wake(t, R_BAD_STATE); return v;
+    }
     t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
     t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
     return 0;
@@ -1182,15 +1196,6 @@ static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32
     LOG("[RED] %s: the lock word %#x at %#llx names no thread (owner handle %#x, %s %#x): answered %s, as Horizon does; %s %s%s",
         svc, word, (unsigned long long)addr, owner, role, thread, answer, from, at, k == 7 ? " (no more of these lines are logged)" : "");
 }
-// OoT 1.1.1's SDK 22.2.8 passes thread ID tags at this arbitration gate during startup.
-// Wait by address for these tags. Zero and invalid handles in the host handle range still fail.
-static int ocarina_start_lock_legacy_wait(uint32_t owner, uint64_t return_address) {
-    if (owner == 0 || owner >= 0x1000 || strcmp(DM_GAME_ID, "0400486024DEC000")) return 0;
-    const module_t *sdk = module_of((const void *)(uintptr_t)return_address);
-    return sdk && !strcmp(sdk->name, "sdk") && !strcmp(sdk->build_id, "1643a838814f9c10c696f930ed681e7f")
-           && return_address == (uint64_t)sdk->base + 0x10be78c;
-}
-
 static int svc_thread_impl(int num, uint64_t *regs) {
     { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; } }
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
@@ -1335,7 +1340,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             // on the tag match alone, so a lock word with owner 0 and the waiters bit (0x40000000) held its caller until some thread released that address
             // (Digimon Story Time Stranger's PoseWorker threads on an iPhone, issue #872)
             thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
-            if (!o && !ocarina_start_lock_legacy_wait(owner, regs[30])) { r = R_BAD_HANDLE; no_owner = 1; }
+            if (!o && !(legacy_lock_tag(owner) && ocarina_legacy_lock_site(regs[30], 0x10be78c))) { r = R_BAD_HANDLE; no_owner = 1; }
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];
                 // Under DM_QOS_MAP the owner runs at least at this thread's class until the lock is handed over (the Horizon kernel lends the waiter's priority the same way): a user-interactive
                 // waiter is never held up by a utility-class owner on a slow core
@@ -1379,8 +1384,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         uint64_t key = regs[0]; int cnt = (int)regs[1], n = 0;
         uint32_t bad = 0, bad_thread = 0; uint64_t bad_addr = 0;   // the first waiter whose lock word named no thread, for the red line after G is let go
         g_lock();
+        int legacy_lock = ocarina_legacy_lock_site(regs[30], 0x10be804);
         for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(2, key)); n++) {   // In kernel order; once turned into a lock wait or woken it is no longer kind 2
-            uint64_t a = w->waddr; uint32_t v = lock_acquire_for(w, a, w->wtag);
+            uint64_t a = w->waddr; uint32_t v = lock_acquire_for(w, a, w->wtag, legacy_lock);
             if (v && !bad) { bad = v; bad_thread = w->handle; bad_addr = a; }
         }
         int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
