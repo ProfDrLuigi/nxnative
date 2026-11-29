@@ -1182,6 +1182,15 @@ static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32
     LOG("[RED] %s: the lock word %#x at %#llx names no thread (owner handle %#x, %s %#x): answered %s, as Horizon does; %s %s%s",
         svc, word, (unsigned long long)addr, owner, role, thread, answer, from, at, k == 7 ? " (no more of these lines are logged)" : "");
 }
+// OoT 1.1.1's SDK 22.2.8 passes thread ID tags at this arbitration gate during startup.
+// Wait by address for these tags. Zero and invalid handles in the host handle range still fail.
+static int ocarina_start_lock_legacy_wait(uint32_t owner, uint64_t return_address) {
+    if (owner == 0 || owner >= 0x1000 || strcmp(DM_GAME_ID, "0400486024DEC000")) return 0;
+    const module_t *sdk = module_of((const void *)(uintptr_t)return_address);
+    return sdk && !strcmp(sdk->name, "sdk") && !strcmp(sdk->build_id, "1643a838814f9c10c696f930ed681e7f")
+           && return_address == (uint64_t)sdk->base + 0x10be78c;
+}
+
 static int svc_thread_impl(int num, uint64_t *regs) {
     { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; } }
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
@@ -1326,11 +1335,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             // on the tag match alone, so a lock word with owner 0 and the waiters bit (0x40000000) held its caller until some thread released that address
             // (Digimon Story Time Stranger's PoseWorker threads on an iPhone, issue #872)
             thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
-            if (!o) { r = R_BAD_HANDLE; no_owner = 1; }
+            if (!o && !ocarina_start_lock_legacy_wait(owner, regs[30])) { r = R_BAD_HANDLE; no_owner = 1; }
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];
                 // Under DM_QOS_MAP the owner runs at least at this thread's class until the lock is handed over (the Horizon kernel lends the waiter's priority the same way): a user-interactive
                 // waiter is never held up by a utility-class owner on a slow core
-                pthread_override_t ov = g_qos_map && o->pt && !o->exited && t->qos > o->qos ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, 0) : NULL;
+                pthread_override_t ov = g_qos_map && o && o->pt && !o->exited && t->qos > o->qos ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, 0) : NULL;
                 r = block(t, 1, -1);
                 if (ov) pthread_override_qos_class_end_np(ov); }
         }
