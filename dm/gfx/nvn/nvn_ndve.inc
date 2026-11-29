@@ -138,10 +138,8 @@ static int ndve_picture_decoded(int *slot) {
     switch (ndve_picture_mode()) { case NP_DECODED: return 1; case NP_AUTO: return ndve_auto(slot); default: return 0; }
 }
 static int ndve_index(NvShader *cs, int from) { for (int i = from; i < NDVE_N; i++) if (!strncmp(cs->key, k_ndve_keys[i], 16)) return i; return -1; }
-// Pipelines and tensors, made once in the background; the game's dispatches run until they are ready
-static void ndve_build(void) {
-    int z = 0; if (!atomic_compare_exchange_strong(&g_nd.state, &z, 1)) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+static void ndve_prepare_resources(void) {
+    @autoreleasepool {
         if (!ndve_offsets()) { MLOG("[RED] NDVE engine: the layer table does not add up to the model's weights; the game's network runs"); g_nd.state = -1; return; }
         NSError *e = nil; id<MTLLibrary> lib = host_lib("ndve_engine", &e);
         if (!lib) { MLOG("[RED] NDVE engine: no library (%s); the game's network runs", e.localizedDescription.UTF8String); g_nd.state = -1; return; }
@@ -174,7 +172,20 @@ static void ndve_build(void) {
         if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); g_nd.state = -1; return; }
         g_nd.state = 2;
         MLOG("NDVE engine ready: nn::ndve's movie network (12 dispatches after the colour conversion) runs as the host's kernels (DM_NDVE_ENGINE=0 runs the game's)");
-    } });
+    }
+}
+
+static dispatch_group_t g_ndve_build_group;
+// Prepare the host pipelines once, in the background, as the movie starts.
+static void ndve_build(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_ndve_build_group = dispatch_group_create();
+        g_nd.state = 1;
+        dispatch_group_async(g_ndve_build_group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            ndve_prepare_resources();
+        });
+    });
 }
 static int ndve_fail(NvShader *cs, const char *why) {
     if (g_nd.pos > 1) { g_nd.off = 1; MLOG("[RED] NDVE engine: %s at %s after %d of the network's dispatches were skipped; the engine is off from now on (this frame's movie picture is not updated)", why, cs->key, g_nd.pos - 1); }
@@ -318,7 +329,24 @@ static int ndve_engine_dispatch(NvShader *cs, int i) {
         return !chk;
     }
     // dispatch i of the sequence: the keys repeat (a8b4, e6be, 0a56 twice), so position decides
-    if (g_nd.pos == 0) { if (i != 1) return 0; if (g_nd.state != 2) return 0; }
+    if (g_nd.pos == 0) {
+        if (i != 1) return 0;
+        // On a cold shader cache the movie can otherwise start compiling the translated U-Net
+        // (including d15370a382630d4e) just before the host kernels become ready. The first
+        // frame cannot finish until that synchronous guest pipeline compile returns.
+        if (!chk && g_nd.state == 1 && !strcmp(DM_GAME_ID, "0400486024DEC000")) {
+            static int waited;
+            if (!waited) {
+                waited = 1;
+                ndve_build();   // Let the one-time group submission complete before waiting on it.
+                uint64_t began = bp_now();
+                dispatch_group_wait(g_ndve_build_group, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+                MLOG("NDVE engine: first movie waited %.1f ms for host kernels (%s)",
+                     (bp_now() - began) / 1e6, g_nd.state == 2 ? "ready" : "using translated pipelines");
+            }
+        }
+        if (g_nd.state != 2) return 0;
+    }
     else if (ndve_index(cs, g_nd.pos) != g_nd.pos) return ndve_fail(cs, "a dispatch out of the network's order");
     const int p = g_nd.pos ? g_nd.pos : 1;
     const p_bind_buf *w = &S.ssbo[5][2], *b = &S.ssbo[5][3];
