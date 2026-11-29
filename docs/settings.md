@@ -6,7 +6,7 @@ The screen before the game starts shows the settings the game supports. A settin
 - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
-- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
+- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Controller mapping](#controller-mapping)
 - [In-game menu](#in-game-menu)
 - [TV](#tv)
 - [Settings in a file](#settings-in-a-file)
@@ -272,6 +272,10 @@ Turn off **Show this window at launch** to start the game at once with your choi
 ### Display mode
 
 **Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
+
+### Controller mapping
+
+Under **Controls**, **Controller mapping**: which key, mouse button or controller input presses each button and stick direction, and what mouse movement moves. **Customize…** opens the map: a tab per player (1 to 8), and for player 1 **Keyboard & mouse** or **Controller** (players 2 to 8 have a controller only), each button, stick direction and motion turn with its inputs; click one and press its key, or hold Shift, Control or Option and press a key for a chord such as ⇧↑, or click a mouse button, or in a controller's view press a controller's button or push its stick (Esc stops; right-click for **Clear**, **Add Input…** for another input as well, or a mouse direction), or pick a layout under **Preset** (the keyboard and a controller each have their own). A controller's input is named for where it is (**Pad B (bottom)**). Under **Mouse and trackpad**, **Mouse moves** puts the mouse on the right stick, the left stick or the motion controls, each with its **Speed** and **Invert Y** ([Mouse and trackpad](playing.md#mouse-and-trackpad-mac)). The map is kept for the game and also changes in the game itself, under **Window › Controller Mapping…** ([Keyboard](playing.md#keyboard-mac)). In an `env.txt`: `DM_KEYMAP`.
 
 ### Cloud saves folder
 
