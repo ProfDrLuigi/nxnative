@@ -22,12 +22,14 @@ class LauncherMods(unittest.TestCase):
             '#define main launcher_program_main\n'
             f'#include "{REPO / "dm/mac/launcher.c"}"\n'
             '#undef main\n'
-            'int dm_mac_launcher(void) { return 0; }\n'
+            'int dm_mac_launcher(int window) { (void)window; return 0; }\n'
+            'void dm_mac_record_launch_keys(void) {}\n'
+            'void dm_prewarm_upload_schedule(void) {}\n'
             'int dm_mac_microphone_consent(void) { return 0; }\n'
             'int dm_mac_settings_available(void) { return 0; }\n'
             'int dm_mac_launcher_wait(pid_t pid) { (void)pid; return 0; }\n'
             'int main(int argc, char **argv) {\n'
-            ' if (argc != 2) return 2; if (!strcmp(argv[1], "--defaults")) app_default_choices(); else mods_overlay(argv[1]);\n'
+            ' if (argc != 2) return 2; mods_overlay(argv[1]);\n'
             ' const char *keys[] = {"DM_ROMFS_OVERLAY", "DM_EXEFS_PATCHES", "DM_AOC_OVERLAY_1", "DM_AOC_OVERLAY_2", "DM_UPSCALER", "DM_NVN_ENC_THREAD", "DM_FPS_HOLD"};\n'
             ' for (unsigned i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {\n'
             '   const char *v = getenv(keys[i]); if (v) printf("%s=%s\\n", keys[i], v);\n'
@@ -62,33 +64,8 @@ class LauncherMods(unittest.TestCase):
                              capture_output=True, text=True)
         return case, dict(line.split("=", 1) for line in run.stdout.splitlines())
 
-    def run_defaults(self, defaults, extra=None):
-        app = Path(tempfile.mkdtemp(dir=self.root)) / "Fixture.app"
-        exe = app / "Contents/MacOS/mods_driver"
-        exe.parent.mkdir(parents=True)
-        shutil.copy2(self.exe, exe)
-        rules = [{"env": "DM_UPSCALER", "values": ["game", "metalfx"]},
-                 {"env": "DM_NVN_ENC_THREAD", "values": ["0", "1"]},
-                 {"env": "DM_FPS_HOLD", "values": ["on", "off"]}]
-        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleExecutable": "mods_driver", "CFBundleIdentifier": "org.nxnative.test.defaults",
-            "CFBundlePackageType": "APPL", "DMSettings": rules, "DMSettingDefaults": defaults}))
-        env = {k: v for k, v in os.environ.items() if not k.startswith("DM_")}
-        env.update(extra or {})
-        run = subprocess.run([str(exe), "--defaults"], env=env, check=True,
-                             capture_output=True, text=True)
-        return dict(line.split("=", 1) for line in run.stdout.splitlines())
-
-    def test_signed_app_defaults_apply_without_settings_window(self):
-        defaults = {"DM_UPSCALER": "metalfx", "DM_NVN_ENC_THREAD": "1", "DM_FPS_HOLD": "off"}
-        self.assertEqual(self.run_defaults(defaults), defaults)
-
-    def test_defaults_preserve_prior_choices_and_validate_values(self):
-        self.assertEqual(self.run_defaults(
-            {"DM_UPSCALER": "metalfx", "DM_NVN_ENC_THREAD": "invalid", "DM_FPS_HOLD": 7},
-            {"DM_UPSCALER": "game"}), {"DM_UPSCALER": "game"})
-        self.assertEqual(self.run_defaults({"DM_UPSCALER": "metalfx"}, {"DM_UPSCALER": ""}),
-                         {"DM_UPSCALER": ""})
+    # Default precedence and value validation are exercised by test_nsp_mac_app.test_saved_choices
+    # through the shared Swift resolver; the removed duplicate C defaults reader had separate tests here.
 
     def test_missing_list_keeps_mods_disabled(self):
         _, got = self.run_mods()

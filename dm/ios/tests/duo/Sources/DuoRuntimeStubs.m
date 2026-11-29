@@ -3,6 +3,7 @@
 #include "dm.h"
 #include "dm_input.h"
 #include "haptics_apple.h"
+#include "pad_switch2_apple.h"
 #include <pthread.h>
 #include <string.h>
 
@@ -118,6 +119,12 @@ int dm_upscaler_live(void) { return g_game_up; }
 int dm_upscaler_set(const char *v) { int m = v && !strcmp(v, "metalfx") ? 1 : v && !strcmp(v, "game") ? 0 : -1; if (g_game_up < 0 || m < 0) return 0; g_game_up = m; return 1; }
 void dm_haptics_apple_init(void) {}
 void dm_haptics_apple_controller(int player, GCController *controller) { (void)player; (void)controller; }
+void dm_haptics_apple_set_sink(int player, void (*sink)(const dm_haptic_state *state)) { (void)player; (void)sink; }
+void dm_joy_set(int player, int side, uint64_t buttons, int32_t sx, int32_t sy) { (void)player; (void)side; (void)buttons; (void)sx; (void)sy; }
+int dm_switch2_start(const dm_switch2_front *front) { (void)front; return 0; }
+void dm_switch2_active(int on) { (void)on; }
+s2_pad *dm_switch2_pads(void) { return NULL; }
+void dm_switch2_rumble(const dm_haptic_state *state) { (void)state; }
 
 int front_ios_boot_ok(void) { return 1; }
 void front_ios_boot(void) {}
@@ -126,6 +133,7 @@ bool dm_show_launcher(void *viewController, void (*done)(void)) { (void)viewCont
 uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 1; }
 uint64_t mtl_present_count(void) { return 0; }
+void mtl_present_edr(float potential, float live) { (void)potential; (void)live; }
 __thread _Atomic int dm_host_work;
 void dm_gfx_suspend(int on) { (void)on; }
 void dm_fstep_settle(void) {}

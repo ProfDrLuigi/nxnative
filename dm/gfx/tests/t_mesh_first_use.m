@@ -55,6 +55,12 @@ int main(void) { @autoreleasepool {
     ms->mesh_kind = tasked->mesh_kind = px->mesh_kind = 2; ms->mesh_notask = px->mesh_notask = 1; px->mesh_threads = 32;
     ms->mesh_obj = px->mesh_obj = [library newFunctionWithName:@"block"]; require(ms->mesh_obj != nil, "the block object function exists");
     ms->mesh_threads = tasked->mesh_threads = ts->mesh_threads = 32; ts->mesh_kind = 1; ts->mesh_payload = 4; fs->rf.color_mask = 1;
+    CHECK(mesh_tghint(ts, tasked, 0) && mesh_tghint(ts, tasked, 1), "32-thread task and mesh declare full SIMD groups");
+    CHECK(!mesh_tghint(nil, ms, 0) && mesh_tghint(nil, ms, 1), "taskless single-thread object keeps the hint off");
+    ms->mesh_threads = 17;
+    CHECK(!mesh_tghint(nil, ms, 1), "partial SIMD group does not claim a full width");
+    ms->mesh_threads = 32;
+
     prog_t programs[4] = {0};
     for (int kind = 0; kind < 4; kind++) {
         NvProg *p = [NvProg new]; p->sh[0] = kind == 3 ? vs : nil; p->sh[4] = kind == 3 ? nil : kind ? tasked : ms;

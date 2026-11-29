@@ -1,4 +1,5 @@
 // Face and full-gamepad mapping of the shared GameController adapter (pad_apple.h) with fake pads: Switch positions, Xbox/PlayStation labels (DM_PAD_LAYOUT), and DM_PAD_MAP.
+// Face buttons and player lights of the shared GameController adapter (pad_apple.h) with fake pads: by position on most pads, by label on a Nintendo pad; no physical controller is needed.
 #import "../pad_apple.h"
 #include <assert.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 @end
 @interface TestController : NSObject
 @property NSString *productCategory;
+@property GCControllerPlayerIndex playerIndex;
 @end
 @implementation TestController
 @end
@@ -89,5 +91,13 @@ int main(void) { @autoreleasepool {
     assert(dm_pad_buttons((GCExtendedGamepad *)(id)ds4) == (DM_BTN_B | DM_BTN_L | DM_BTN_R | DM_BTN_PLUS | DM_BTN_LS | DM_BTN_UP));
 
     unsetenv("DM_PAD_LAYOUT"); unsetenv("DM_PAD_MAP");
+    // Player lights: nil is a no-op, players 1-4 light their own, 5-8 and a free controller clear the index
+    assert(dm_pad_lights(nil, 0) == 0);
+    TestController *c = [TestController new]; GCController *gc = (GCController *)(id)c;
+    c.playerIndex = GCControllerPlayerIndexUnset;
+    GCControllerPlayerIndex want[4] = {GCControllerPlayerIndex1, GCControllerPlayerIndex2, GCControllerPlayerIndex3, GCControllerPlayerIndex4};
+    for (int p = 0; p < 4; p++) { assert(dm_pad_lights(gc, p) == 1); assert(c.playerIndex == want[p]); }
+    for (int p = 4; p < 8; p++) { c.playerIndex = GCControllerPlayerIndex2; assert(dm_pad_lights(gc, p) == 0); assert(c.playerIndex == GCControllerPlayerIndexUnset); }
+    c.playerIndex = GCControllerPlayerIndex3; assert(dm_pad_lights(gc, -1) == 0); assert(c.playerIndex == GCControllerPlayerIndexUnset);
     printf("t_pad_apple OK\n");
 } return 0; }

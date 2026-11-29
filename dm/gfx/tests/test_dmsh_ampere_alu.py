@@ -41,14 +41,19 @@ class FloatRed(Translated):
 
     def test_storage_add_is_one_native_add(self):
         import dmsh_rewrite
-        code = b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5)) + b''.join(inst(*waiting(i)) for i in (s2r_tid(6), self.RED_E)) + inst(*EXIT)
+        def red_e(off): return (self.RED_E[0], (self.RED_E[1] & ~(0xffffff << 40)) | ((off & 0xffffff) << 40))
+        code = (b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5))
+                + b''.join(inst(*waiting(i)) for i in (s2r_tid(6), red_e(0), red_e(4), red_e(8)))
+                + inst(*EXIT))
         for reduced in (True, False):   # dmsh_build's default (an add) and XLATE_REDUCED=0 (spvFAdd)
             with self.subTest(reduced=reduced):
                 msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0], reduced=reduced)
                 self.assertIn('cp_s0', msl)   # traced to the storage buffer, not the memory pool table
-                out = dmsh_rewrite.float_add_msl(msl)
+                self.assertRegex(msl, r'\(\*spvDescriptorSet0\.cp_s0\)\._m0\[int\(_\d+\)\]')
+                out = dmsh_rewrite.float_add_msl(dmsh_rewrite.select_guards(msl))
                 self.assertIn('static __attribute__((noinline)) void dm_atomic_add_f32', out)
-                self.assertRegex(out, r'dm_atomic_add_f32\(\(device atomic_float\*\)&\(\*spvDescriptorSet0\.cp_s0\)\._m0\[0\], _\d+\);')
+                for w in (0, 1, 2):
+                    self.assertRegex(out, rf'dm_atomic_add_f32\(\(device atomic_float\*\)&\(\*spvDescriptorSet0\.cp_s0\)\._m0\[{w}\], _\d+\);')
                 self.assertNotIn('atomic_compare_exchange_weak_explicit', out)
 
 
@@ -376,6 +381,35 @@ class CompareFtz(Alu):
 
     def test_against_zero_flushes_one(self):
         self.assertEqual(self.kept((self.FSETP[0], 0x000000ff1300720b), self.FSEL, srcs=(19, 20)).count(self.FLUSH), 1)
+
+    def test_against_normal_nonzero_const_skips_ftz(self):
+        # FSETP.NEU.FTZ.AND P0, PT, R19, 1.0f, PT (form 4 imm32 = 0x3f800000): every denormal compares identically to 0.0 against 1.0
+        msl = self.kept((self.FSETP[0], 0x3f8000001300780b), self.FSEL, srcs=(19, 20))
+        self.assertNotIn(self.FLUSH, msl)
+        self.assertNotIn('isnan(', msl)
+
+    def test_unordered_compare_avoids_isnan(self):
+        # FSETP.NEU / FSETP.LTU lower to negated ordered comparisons instead of cmp || isnan(a) || isnan(b)
+        self.assertNotIn('isnan(', self.kept(self.FSETP, self.FSEL, srcs=(19, 20)))
+        ltu = ((self.FSETP[0] & ~(0xf << 12)) | (0x9 << 12), self.FSETP[1])
+        self.assertNotIn('isnan(', self.kept(ltu, self.FSEL, srcs=(19, 20)))
+
+
+class FmnmxConstZero(Alu):
+    """FMNMX signed-zero tie-break (<< 1 == 0) is omitted when either operand is a non-zero constant, and kept when both can be zero."""
+    FMNMX_IMM1 = (0x000fe20003800000, 0x3f80000013067809)   # FMNMX R6, R19, 1.0f, PT
+    FMNMX_RZ = (0x000fe20003800000, 0x000000ff13067209)     # FMNMX R6, R19, RZ, PT
+
+    def test_nonzero_const_skips_signed_zero_check(self):
+        msl = self.kept(self.FMNMX_IMM1, srcs=(19,))
+        self.assertIn('min(', msl)
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('max(', msl)
+
+    def test_zero_operand_keeps_signed_zero_check(self):
+        msl = self.kept(self.FMNMX_RZ, srcs=(19,))
+        self.assertIn('<< 1', msl)
+        self.assertNotIn('max(', msl)
 
 
 class Vote(Alu):
