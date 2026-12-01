@@ -97,7 +97,8 @@ def launcher_sources():   # units the launcher compiles, and the headers those u
     host = HERE.parent / 'host'
     return [HERE / 'launcher.c', host / 'romfs_image.h', host / 'save_sync.c', host / 'save_sync.h', host / 'save_sync_apple.m',
             host / 'session_events.c', host / 'session_events.h', host / 'lan_discovery.m', host / 'dm_lan_peers.h', host / 'net_socket.h',
-            HERE / 'keymap_bridge.c', HERE / 'pad_bridge.m', host / 'keymap.h', host / 'keymap_mouse.h', host / 'keymap_presets.h', host / 'pad_map.h', host / 'pad_apple.h']
+            HERE / 'keymap_bridge.c', HERE / 'pad_bridge.m', host / 'keymap.h', host / 'keymap_mouse.h', host / 'keymap_presets.h', host / 'pad_map.h', host / 'pad_apple.h',
+            host / 'motion_pro.h', host / 'motion_fusion.h']
 
 
 def swift_sources():   # the settings window, with shared settings and services
@@ -113,7 +114,7 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the k
             extra = ['-fobjc-arc'] if src.suffix == '.m' else []
             run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
         run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '5', '-parse-as-library', '-module-cache-path', Path(t) / 'module-cache',
-             '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network', '-framework', 'GameController'])
+             '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network', '-framework', 'GameController', '-framework', 'IOKit'])
 
 
 def make_icns(jpg, out):   # the game's icon (256x256 JPEG) at every size an .icns holds
