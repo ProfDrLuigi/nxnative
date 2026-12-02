@@ -149,6 +149,7 @@ struct LauncherView: View {
     let fit: (LauncherWindowLayout.FormHeight) -> Void
     @AppStorage("window.show") private var show = true
     @AppStorage("window.advanced") private var advanced = false
+    @State private var inputTab = false
     @State private var checking = false
     @State private var check = 0   // which Play the running check is for: one the player went on from without it is dropped
 
@@ -158,12 +159,29 @@ struct LauncherView: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(info("CFBundleName") ?? "Game").font(.title2.weight(.semibold))
-                    Text("Version \(info("CFBundleShortVersionString") ?? "1.0")").foregroundStyle(.secondary)
+                    Text("Version \(info("DMGameVersion") ?? info("CFBundleShortVersionString") ?? "1.0")").foregroundStyle(.secondary)
+                    Text("App bundle version \(info("CFBundleShortVersionString") ?? "1.0.0")").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
             }
             .padding([.horizontal, .top], 20)
+            Picker("", selection: $inputTab) {
+                Text("Settings").tag(false)
+                Text("Input").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
             Form {
+                if inputTab {
+                    Section("Controller sticks") {
+                        ForEach(m.rows(in: "Controls", basic: true).filter { stickSetting($0) }) {
+                            SettingRow(s: $0, m: m)
+                        }
+                    }
+                    ControllerMappingSection()
+                } else {
                 settingSections(basic: true)
                 if m.values["DM_MIC"] == "1" { MicrophoneDevicePicker() }
                 CloudSavesSection()
@@ -173,7 +191,6 @@ struct LauncherView: View {
                         PrewarmUploadSetting()
                     }
                 }
-                if !m.sections(basic: true).contains("Controls") { ControllerMappingSection() }   // below Controls (settingSections), else here
                 Section {
                     // a Button, not an empty DisclosureGroup: the sections below live outside it, and in a grouped Form a DisclosureGroup does not toggle on row/label clicks (and failed to open on macOS 27)
                     Button { advanced.toggle() } label: {
@@ -198,6 +215,7 @@ struct LauncherView: View {
                     } footer: {
                         Text("Brings back all settings this game was tested with.")
                     }
+                }
                 }
             }
             .formStyle(.grouped)
@@ -245,15 +263,18 @@ struct LauncherView: View {
         }
     }
 
+    private func stickSetting(_ s: Setting) -> Bool {
+        ["DM_PAD_STICK_DZ", "DM_PAD_STICK_SENS"].contains(s.env)
+    }
+
     @ViewBuilder private func settingSections(basic: Bool) -> some View {
         ForEach(m.sections(basic: basic), id: \.self) { section in
-            let rows = m.rows(in: section, basic: basic)
+            let rows = m.rows(in: section, basic: basic).filter { !stickSetting($0) }
             if !rows.isEmpty {
                 Section(section) {
                     ForEach(rows) { SettingRow(s: $0, m: m) }
                 }
             }
-            if basic && section == "Controls" { ControllerMappingSection() }   // the controller mapping, right below the controls
         }
     }
 }

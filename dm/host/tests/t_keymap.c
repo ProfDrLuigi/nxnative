@@ -6,6 +6,7 @@
 #include "../keymap_mouse.h"
 #include "../keymap_presets.h"
 #include "../dm_input.h"
+#include "../stick_shape.h"
 #include <unistd.h>
 #include <math.h>
 #include <stdio.h>
@@ -292,6 +293,14 @@ int main(void) {
       CHECK(km_format(&big, f1, sizeof f1) < (int)sizeof f1 && km_preset_write(&big, KM_DEV_KEYBOARD, 0, "Every key", f2, sizeof f2) < (int)sizeof f2, "every input of every player: the full form and the file fit");
       keymap back; CHECK(km_parse(&back, f1, NULL, 0) == 0 && km_same(&big, &back), "and read back"); }
     unsetenv("HOME"); path[0] = 'x'; CHECK(km_preset_save(&m, KM_DEV_KEYBOARD, 0, "No home", path, sizeof path) == -1 && !path[0], "no HOME: -1, no path");
+    { stick_shape shape; stick_shape_default(&shape);
+      int32_t a[] = {1000, -1000, 16384, 0};
+      stick_shape_axes(&shape, a);
+      CHECK(a[0] == 1000 && a[1] == -1000 && a[2] == 16384, "default stick shape preserves input");
+      CHECK(stick_shape_parse(&shape, "0.1", "1.5") == 0, "valid stick settings");
+      stick_shape_axes(&shape, a);
+      CHECK(a[0] == 0 && a[1] == 0 && a[2] > 21000 && a[2] < 23000, "radial deadzone and gain");
+      CHECK(stick_shape_parse(&shape, "0.9", "4") == 2, "out of range settings are rejected"); }
     printf("t_keymap: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

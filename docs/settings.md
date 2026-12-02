@@ -349,3 +349,12 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Performance HUD | `DM_METAL_HUD` | `1`, `0` |
 
 `DM_LAUNCHER=0` skips the settings screen; the choices you saved there still apply. `DM_SAVED_CHOICES=0` starts with the tested defaults and keeps your saved choices for later. How the settings are listed for each game: [dm/games/settings.tsv](../dm/games/settings.tsv).
+
+### Controller stick settings (Mac)
+
+The Input tab offers the controller mapping, including its per-device presets and controller test, and two analog stick controls. **Dead zone** removes small movements near the center. **Sensitivity** scales the remaining radial deflection while retaining its direction. The default values of 0 and 1 preserve the original input.
+
+| Setting | Environment | Values |
+| --- | --- | --- |
+| Dead zone | `DM_PAD_STICK_DZ` | 0 to 0.5 |
+| Sensitivity | `DM_PAD_STICK_SENS` | 0.25 to 3 |

@@ -135,6 +135,9 @@ def info_plist(a, minos, icon):
          'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
          'NSBonjourServices': ['_http._tcp'],   # lan_discovery.m: HTTP discovery on Wi-Fi (dm_lan_peers.h)
          'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': False, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1, 'DMShowFPS': a.show_fps}
+    p['DMGameVersion'] = a.version or 'Unknown'
+    if getattr(a, 'app_version', None):
+        p['CFBundleVersion'] = p['CFBundleShortVersionString'] = a.app_version
     if icon: p['CFBundleIconFile'] = 'AppIcon'
     if getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):
         p['DMPrewarmUploadURL'] = a.prewarm_upload_url
@@ -644,6 +647,7 @@ def parse(argv):
     endpoint = HERE.parent / 'services/prewarm-inbox/endpoint.txt'
     ap.add_argument('--prewarm-upload-url', default=os.environ.get('DM_PREWARM_UPLOAD_URL',
                     endpoint.read_text(encoding='utf-8').strip() if endpoint.is_file() else None))
+    ap.add_argument('--app-version', help='bundle release version, separate from the game version')
     ap.add_argument('--version'); ap.add_argument('--bundle-id'); ap.add_argument('--category'); ap.add_argument('--lang'); ap.add_argument('--marker', help='the profile\'s romfs_marker')
     ap.add_argument('--icon', help='the game icon (icon.jpg from the control data)')
     ap.add_argument('--sign', default='-', help='codesign identity (default: - = ad-hoc)')

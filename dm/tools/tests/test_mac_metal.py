@@ -15,7 +15,7 @@ class MacMetal(unittest.TestCase):
         mac_min = re.search(r'^MACOS_MIN := (\S+)', (REPO / 'dm/mac/min_os.mk').read_text(), re.M)
         assert mac_min is not None
         self.assertEqual(dmsh_chain.MAC_METAL, [
-            'xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1',
+            'xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', '-std=metal4.0',
             f'-mmacosx-version-min={mac_min.group(1)}', '-fpreserve-invariance', '-fwrapv', '-fmetal-math-mode=relaxed',
         ])
 

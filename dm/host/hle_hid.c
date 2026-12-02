@@ -19,6 +19,7 @@
 #include <math.h>
 #include "motion_fusion.h"
 #include "pad_map.h"
+#include "stick_shape.h"
 
 // The host exposes no external Joy-Con bus accessories. GetBusHandle leaves the output untouched when no bus is available
 // (SDK 20.5.21, +0x53c478 checks the reply flag before the store). NES Classics 9.1.0 polls this once per frame.
@@ -90,7 +91,14 @@ void dm_pad_map_set(int p, const uint8_t *to) {
     atomic_fetch_add(&g_pm_seq[p], 1);
     atomic_store(&g_pm_on[p], 1);
 }
+static stick_shape g_stick_shape = {0, 1};
+static pthread_once_t g_stick_shape_once = PTHREAD_ONCE_INIT;
+static void pad_stick_shape_init(void) {
+    stick_shape_parse(&g_stick_shape, getenv("DM_PAD_STICK_DZ"), getenv("DM_PAD_STICK_SENS"));
+}
 static void pad_map(int p, uint64_t *b, int32_t ax[4]) {
+    pthread_once(&g_stick_shape_once, pad_stick_shape_init);
+    stick_shape_axes(&g_stick_shape, ax);
     if (!atomic_load(&g_pm_on[p])) return;
     uint64_t w[3]; uint32_t s0, s1;
     do { s0 = atomic_load(&g_pm_seq[p]); for (int i = 0; i < 3; i++) w[i] = atomic_load(&g_pm_words[p][i]); s1 = atomic_load(&g_pm_seq[p]); } while ((s0 & 1) || s0 != s1);
