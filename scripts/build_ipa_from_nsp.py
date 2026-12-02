@@ -2259,15 +2259,11 @@ def _ue_decoder_key(repo):
     return fingerprint(('files', tools + ([oodle] if oodle.is_file() else [])))
 
 
-def ue_stamp(d, repo=None):
-    """Identity of an extraction's Unreal shader decode inputs: containing RomFS.img identity when packed, or participating pak/TOC/UCAS/Manifest identities when loose,
-    plus the source ExeFS/main used to select keys and the versions of the applicable decoder inputs."""
-    r = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(r / 'dm/gfx/tools')); import uepak
-    d = Path(d)
-    src = rfs.source(d)
+def ue_romfs_identity(src):
+    """Identity of all archive inputs within a packed image or a loose RomFS."""
+    import uepak
     if rfs.is_image(src):
-        romfs_sig = {'kind': 'image', 'image': _ue_file_id(src)}
+        identity = {'kind': 'image', 'image': _ue_file_id(src)}
     else:
         files = {}
         src_path = Path(src)
@@ -2286,16 +2282,27 @@ def ue_stamp(d, repo=None):
             for p in src_path.iterdir():
                 if p.name.startswith('Manifest_') and p.name.endswith('.txt') and p.is_file():
                     files[p.relative_to(src_path).as_posix()] = _ue_file_id(p)
-        romfs_sig = {'kind': 'loose', 'files': [[k, files[k]] for k in sorted(files)]}
+        identity = {'kind': 'loose', 'files': [[k, files[k]] for k in sorted(files)]}
+    return identity
+
+
+def ue_stamp(d, repo=None, dlc_roms=()):
+    """Identity of an extraction's Unreal shader decode inputs: containing RomFS.img identity when packed, or participating pak/TOC/UCAS/Manifest identities when loose,
+    plus the source ExeFS/main used to select keys and the versions of the applicable decoder inputs."""
+    r = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(r / 'dm/gfx/tools')); import uepak
+    d = Path(d)
     payload = {
-        'romfs': romfs_sig,
+        'romfs': ue_romfs_identity(rfs.source(d)),
         'main': _ue_file_id(d / 'ExeFS/main'),
         'decoder': _ue_decoder_key(r),
     }
+    if dlc_roms:
+        payload['dlc'] = [[Path(src).name, ue_romfs_identity(src)] for src in dlc_roms]
     return 'ue-archives-v3\n' + json.dumps(payload, separators=(',', ':'), sort_keys=True) + '\n'
 
 
-def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
+def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g, dlc_roms=()):
     """A game with Unreal paks (Octopath Traveler 0): Unreal Engine keeps its shaders in the shader code archives of its paks, each shader Oodle-compressed, and only the game's own Oodle
     decodes them. dm/gfx/tools/uepak.py takes the archives out of the paks (the pak index is AES-encrypted with a key from main) and writes one Oodle job; the game's code decodes it in the Mac host
     (DM_OODLE_JOB, dm/host/hle_oodle.c: right before nnMain, then the host exits), and the decoded archives go to <version dir>/ue_shaders, where shader_split.py reads them.
@@ -2303,7 +2310,10 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
     which uepak.py decodes itself, as it does with Zlib in version 1 archives. Unreal Engine 5.6 (FINAL FANTASY RESONANCE) keeps its shader libraries in the IoStore container instead, two layers
     of Oodle (container blocks, then each shader group): uepak.py reads them through the game's Oodle in the host's tool mode (uepak.OodleHost), with no boot. A folder whose stamp matches its inputs is reused"""
     sys.path.insert(0, str(repo / 'dm/gfx/tools')); import uepak
-    stamps = {v: ue_stamp(d, repo) for v, d in dirs.items()}
+    def extras(version):
+        return dlc_roms if version == pkg_ver else ()
+
+    stamps = {v: ue_stamp(d, repo, extras(v)) for v, d in dirs.items()}
     todo = {}
     for v, d in dirs.items():
         sf = d / 'ue_shaders/stamp'
@@ -2315,44 +2325,67 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
         say(f'reusing the decoded shader archives: {", ".join(str(d / "ue_shaders") for d in dirs.values())}')
         PROG.end('reused'); return
     t0, total, host = time.time(), 0, None
-    for v, d in todo.items():
-        before = stamps[v]
-        jd, rd, log = work / f'tmp/ue_job_{v}', work / 'tmp/ue_run', logs / f'ue_decode_{v}.log'
+
+    def get_host():
+        nonlocal host
+        if not host:
+            PROG.set(step='building the Mac host')
+            host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+        return host
+
+    def decode_source(v, d, source, label, out, required):
+        jd, rd, log = work / f'tmp/ue_job_{label}', work / 'tmp/ue_run', logs / f'ue_decode_{label}.log'
         rmtree(jd); rmtree(rd)
-        for s in ('save', 'temp'): (rd / s).mkdir(parents=True)
-        dec = None
-        if uepak.io_shader_tocs(str(rfs.source(d))):
-            if not host:
-                PROG.set(step='building the Mac host')
-                host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
-            dec = uepak.OodleHost(host, patched, env)
-        PROG.set(step=f'{v}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
-        try: listing, n = uepak.job(str(rfs.source(d)), str(d / 'ExeFS/main'), str(jd), decode=dec)
-        except ValueError as e: raise BuildError(str(e)) from e   # a damaged pak, archive or main (uepak's errors name it)
+        for name in ('save', 'temp'): (rd / name).mkdir(parents=True)
+        dec = uepak.OodleHost(get_host(), patched, env) if uepak.io_shader_tocs(str(source)) else None
+        PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
+        try: listing, n = uepak.job(str(source), str(d / 'ExeFS/main'), str(jd), decode=dec)
+        except ValueError as e: raise BuildError(str(e)) from e
         finally:
             if dec: dec.close()
-        if not listing: raise BuildError(f'the RomFS has Unreal paks, but none under {rfs.source(d)} holds a shader code archive: where the shaders are has to be found first')
-        say(f'{v}: ' + '; '.join(f'{x["name"]} {x["shaders"]:,} shaders' + (f' ({x["compression"]})' if x.get('compression') else '') for x in listing)
+        if not listing:
+            rmtree(jd); rmtree(rd)
+            if required: raise BuildError(f'the RomFS has Unreal paks, but none under {source} holds a shader code archive: where the shaders are has to be found first')
+            return 0
+        say(f'{label}: ' + '; '.join(f'{x["name"]} {x["shaders"]:,} shaders' + (f' ({x["compression"]})' if x.get('compression') else '') for x in listing)
             + (f'; decoding {n:,} with the game\'s Oodle in the Mac host' if n else ''))
-        if n:   # Oodle-compressed shaders (Octopath Traveler 0); LZ4 ones (Unreal Engine 4.26 and later by default) are decoded by uepak.py already
-            if not host:
-                PROG.set(step='building the Mac host')
-                host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
-            PROG.set(step=f'{v}: decoding {n:,} shaders in the Mac host')
+        if n:
+            h = get_host()
+            PROG.set(step=f'{label}: decoding {n:,} shaders in the Mac host')
             henv = dict(env, DM_ROMFS=str(rfs.source(dirs[pkg_ver])), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_OODLE_JOB=str(jd / 'oodle.job'))
-            rc = boot_mac(host, patched, henv, rd, log, UE_DECODE_SECS)
+            rc = boot_mac(h, patched, henv, rd, log, UE_DECODE_SECS)
             if rc != 0 or not (jd / 'oodle.job.out').exists():
                 PROG.end(ok=False)
                 PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=20)).rstrip('\n'))
                 raise BuildError(f'the Oodle decode run stopped with exit {rc} (host output: {log})')
+        uepak.finish(str(jd), str(out))
+        rmtree(jd); rmtree(rd)
+        return sum(x['shaders'] for x in listing)
+
+    for v, d in todo.items():
+        before = stamps[v]
         out = d / 'ue_shaders.partial'; rmtree(out)
-        uepak.finish(str(jd), str(out)); (out / 'stamp').write_text(before)
-        if ue_stamp(d, repo) != before:
-            rmtree(out); rmtree(jd); rmtree(rd)
+        total += decode_source(v, d, rfs.source(d), v, out, required=True)
+        # DLCs use the same main module's decoder. Keep their archives distinct even if their
+        # original names overlap a base archive or an archive in another add-on.
+        for source in extras(v):
+            index = Path(source).stem
+            if not index.isdecimal(): raise BuildError(f'invalid DLC image index: {source}')
+            part = out / f'aoc-{index}'
+            count = decode_source(v, d, source, f'{v}-aoc-{index}', part, required=False)
+            if count:
+                for archive in sorted(part.glob('*.ushaderbytecode')):
+                    archive.rename(out / f'aoc-{index}-{archive.name}')
+                rmtree(part)
+                total += count
+        (out / 'stamp').write_text(before)
+        if ue_stamp(d, repo, extras(v)) != before:
+            rmtree(out)
             PROG.end(ok=False)
             raise BuildError(f'{v}: Unreal shader inputs changed while decoding; run again when inputs are stable')
-        swap_in(out, d / 'ue_shaders'); rmtree(jd); rmtree(rd); total += sum(x['shaders'] for x in listing)
+        swap_in(out, d / 'ue_shaders')
     PROG.end(f'{total:,} shaders in {hms(time.time() - t0)}')
+
 
 
 CAPTURE_SECS = 120   # the longest run-time shader capture: Super Mario Galaxy creates its 3,089 Vulkan modules within 6 s of its first one (about 15 s after boot on an M4 Pro)
@@ -4281,7 +4314,7 @@ def _main(args, cleanup):
         if HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
             PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
-    if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
+    if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g, dlc_roms=dlc_roms)
     sh = work / 'shader'
     if gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk') if vkcap else None

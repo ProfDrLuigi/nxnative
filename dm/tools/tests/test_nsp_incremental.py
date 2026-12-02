@@ -1136,7 +1136,7 @@ class UeShaderDecodeStamp(Base):
         self.patched = self.tmp / 'patched'; self.patched.mkdir()
         self.g = game.Game(self.src)
 
-    def _decode(self, d):
+    def _decode(self, d, dlc_roms=()):
         class FakeOodle:
             def __init__(self, *a, **kw): pass
             def __call__(self, data, size): return data
@@ -1145,7 +1145,7 @@ class UeShaderDecodeStamp(Base):
              mock.patch.object(self.uepak, 'OodleHost', FakeOodle), \
              mock.patch.object(self.uepak, 'nso_image', return_value=(b'', 0, 0)), \
              mock.patch.object(nsp, 'say'):
-            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g)
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=dlc_roms)
 
     def _outputs(self, d):
         out = d / 'ue_shaders'
@@ -1170,6 +1170,37 @@ class UeShaderDecodeStamp(Base):
         rdir.mkdir(parents=True)
         arch = self.v8_fix.v1_archive([(b'\x01' * 20, shader_bytes, len(shader_bytes), 3)])
         self.v8_fix.pak(rdir / 'Game.pak', [('Game/Content/ShaderArchive-Game-GLSL_SWITCH.ushaderbytecode', arch, False)])
+
+    def test_shared_dlc_archive_union_and_stamp(self):
+        import romfs_image
+        d = self.tmp / 'base_union'
+        (d / 'ExeFS').mkdir(parents=True)
+        (d / 'ExeFS/main').write_bytes(b'main-v1')
+        available = self.tmp / 'dlc_union'
+        image = self.tmp / '1.img'
+        base_shader, dlc_shader, changed = b'LSLG-base-shader', b'LSLG-dlc-shaderA', b'LSLG-dlc-shaderB'
+        self._make_pak(d, base_shader)
+
+        def pack_dlc(raw):
+            self._make_pak(available, raw)
+            image.unlink(missing_ok=True)
+            romfs_image.pack(available / 'RomFS', image)
+
+        pack_dlc(dlc_shader)
+        self._decode(d, [image])
+        before = self._outputs(d)
+        self.assertEqual(len(before), 2)
+        dlc_name = next(name for name in before if name.startswith('aoc-1-'))
+        self.assertIn(dlc_shader, before[dlc_name])
+        self.assertTrue(any(base_shader in data for data in before.values()))
+        with mock.patch.object(self.uepak, 'job', side_effect=AssertionError('unchanged input should reuse')):
+            self._decode(d, [image])
+        pack_dlc(changed)
+        self._decode(d, [image])
+        self.assertIn(changed, self._outputs(d)[dlc_name])
+        self._decode(d)
+        self.assertEqual(len(self._outputs(d)), 1)
+        self.assertIn(base_shader, next(iter(self._outputs(d).values())))
 
     def test_equal_length_ucas_and_pak_replacements_match_clean_decode(self):
         # 1. Loose equal-length UCAS replacement
