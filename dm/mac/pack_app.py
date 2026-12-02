@@ -20,6 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'tools'))
 import nso_syms
+import nacp
 import romfs as rfs
 import shader_lib
 import vol_space   # the space a build may write, with what APFS frees on demand
@@ -135,7 +136,8 @@ def info_plist(a, minos, icon):
          'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
          'NSBonjourServices': ['_http._tcp'],   # lan_discovery.m: HTTP discovery on Wi-Fi (dm_lan_peers.h)
          'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': False, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1, 'DMShowFPS': a.show_fps}
-    p['DMGameVersion'] = a.version or 'Unknown'
+    control = getattr(a, 'control_nacp', None)
+    p['DMGameVersion'] = (nacp.display_version(control) if control else '') or a.version or 'Unknown'
     if getattr(a, 'app_version', None):
         p['CFBundleVersion'] = p['CFBundleShortVersionString'] = a.app_version
     if icon: p['CFBundleIconFile'] = 'AppIcon'
@@ -486,7 +488,7 @@ def pack(a):
         if not codesign: raise SystemExit('codesign is not available')
         codesign = Path(codesign).resolve()
         minos = min_os(a.host)
-        sources = [Path(__file__).resolve(), *launcher_sources(), HERE.parent / 'tools/romfs.py', HERE.parent / 'tools/nso_syms.py'] + swift_sources()
+        sources = [Path(__file__).resolve(), *launcher_sources(), HERE.parent / 'tools/romfs.py', HERE.parent / 'tools/nso_syms.py', HERE.parent / 'tools/nacp.py'] + swift_sources()
         large = {*msls, *pso, *(p for x in programs for p in x[5])}   # the shader libraries and pipeline archives (13.5 GB for Ocarina of Time): by stat, as the RomFS trees below
         def tree(p):   # a folder's entries; a RomFS image's one row as a large file's (as_packed)
             rows = inventory(Path(p))

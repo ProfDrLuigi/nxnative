@@ -69,6 +69,12 @@ def version(path):
     return version_data(p.read_bytes()) if p.is_file() else ''
 
 
+def display_version(path):
+    """The game's full display version, including four-part versions."""
+    p = Path(path)
+    return p.read_bytes()[0x3060:0x3070].split(b'\0', 1)[0].decode('ascii', errors='replace') if p.is_file() else ''
+
+
 def version_data(data):
     """Read a display version from NACP bytes, including a NACP held in NUP metadata."""
     return bundle_version(data[0x3060:0x3070].decode('ascii', errors='replace'))
