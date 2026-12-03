@@ -9,6 +9,7 @@
 #   sub sp, sp, xN      → xN rounded up to 16 first (Apple's kernel faults on a misaligned sp, Horizon does not; site_sp_align)
 #   sub sp, sp, #imm … add sp, sp, #imm with imm not a multiple of 16 → both rounded up to 16, when nothing between them reaches past the frame (odd_sp_frames)
 #   ldxr* / ldxp → ldaxr* / ldaxp, stxr* / stxp → stlxr* / stlxp: every exclusive access gets acquire or release ordering (exclusive_order_sites; the games ran on the Switch's Cortex-A57 without it, Apple cores need it)
+#   ldaxr*; str/stur [sp|x29,#imm]; stlxr*; cbnz → swpal*; str/stur; mov Ws,wzr; nop: removes compiler stack spills from atomic-exchange loops (exclusive_swap_spill_sites; a spill in the same 64-byte ERG clears Apple Silicon's exclusive monitor)
 #   the completer of Trinity's per-frame rendezvous: dmb ish between its flag store and its load of the state word (trinity_completer_sites; exactly one such function in a module, or no change)
 #   spin wait loops     → a copy whose back-edges pass a spin gate (the host yields there; a busy poll costs nothing on the Switch, see "Spin waits")
 #   Registered cuts (CUTS of the patch files, restricted by NSO build ID, see "Registered patches"): before rewriting, the original bytes are asserted one by one and any mismatch aborts; results are listed in <name>.cuts.tsv
@@ -903,6 +904,51 @@ ORDERED = set(exclusive_order_sites(IMG, CODE_RANGES))   # changed_runs leaves t
 for o in ORDERED:
     struct.pack_into('<I', IMG, o, struct.unpack_from('<I', IMG, o)[0] | 0x8000)   # ldxr → ldaxr, stxr → stlxr, ldxp → ldaxp, stxp → stlxp
 if ORDERED: stats['exclusive_ordered'] = len(ORDERED)
+def exclusive_swap_spill_sites(img, ranges):
+    """(offset, swpal, store, mov_zero) of 4-instruction atomic-exchange loops with a frame-local stack spill between ldaxr* and stlxr*:
+      L: ldaxr[b|h] Rt, [Rn]
+         str/stur   Rt, [sp|x29, #imm]   (non-writeback spill of Rt)
+         stlxr[b|h] Ws, Rv, [Rn]         (same width and Rn)
+         cbnz       Ws/Xs, L
+    Armv8 forbids stores between Load-Exclusive and Store-Exclusive (B2.9.5). On Apple Silicon the exclusive reservation granule is 64 bytes: when [Rn] is a stack-local
+    atomic and the spill slot lies in the same 64-byte line, the spill clears the local monitor and stlxr fails forever (Pokémon Legends: Arceus 1.1.1 main+0x1e916b8,
+    sp+0xa0 vs sp+0xc8, permanent stall after the Arceus dialogue on iOS where sp % 64 == 0x30). Lowered in place to ARMv8.1-A LSE (swpal[b|h]; <spill>; mov Ws, wzr; nop).
+    Candidates whose interior words (+4, +8, +12) are targeted by a direct branch in ranges are left alone."""
+    cands = []
+    for s, e in ranges:
+        for m in re.finditer(rb'[\x08\x48\x88\xC8]', img[s:e]):
+            o = s + m.start() - 3
+            if o & 3 or o < s or o + 16 > e: continue
+            w0, w1, w2, w3 = struct.unpack_from('<4I', img, o)
+            if w0 & 0x3FFFFC00 != 0x085FFC00: continue                                     # ldaxr[b|h] Rt, [Rn]
+            sz, rn, rt = w0 >> 30 & 3, w0 >> 5 & 31, w0 & 31
+            if rt == 31 or rt == rn: continue
+            if w1 & 0x3FC00000 != 0x39000000 and w1 & 0x3FE00C00 != 0x38000000: continue   # str[b|h] unsigned imm or stur[b|h] unscaled (no writeback)
+            rb = w1 >> 5 & 31
+            if rb not in (29, 31) or (w1 & 31) != rt: continue                             # frame-local spill of Rt through x29 or sp
+            if w2 & 0x3FE0FC00 != 0x0800FC00 or (w2 >> 30 & 3) != sz: continue             # stlxr[b|h] Ws, Rv, [Rn] of the same width
+            ws, rn2, rv = w2 >> 16 & 31, w2 >> 5 & 31, w2 & 31
+            if rn2 != rn or ws == 31 or ws == rn or ws == rv or ws == rb or rv == rt: continue
+            if 18 in (rn, rt, rv, ws): continue                                            # Capstone 5 regs_access omits Rs/Rt on swpal
+            if w3 & 0x7FFFFFFF != (0x35FFFFA0 | ws): continue                              # cbnz Ws/Xs, #-12 (back to L)
+            swpal = sz << 30 | 0x38E08000 | rv << 16 | rn << 5 | rt                        # swpal[b|h] Rv, Rt, [Rn]
+            cands.append((o, swpal, w1, 0x2A1F03E0 | ws))                                  # mov Ws, wzr
+    if not cands: return []
+    mids = {o + k for o, _, _, _ in cands for k in (4, 8, 12)}
+    hit = set()
+    for s, e in ranges:
+        for at in range(s, e, 4):
+            w = struct.unpack_from('<I', img, at)[0]; t = w >> 24
+            if t == 0x54 and not w & 0x10 or t & 0x7E == 0x34: d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
+            elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
+            elif t & 0x7C == 0x14: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
+            else: continue
+            dest = at + 4 * d
+            if dest in mids: hit.add(dest)
+    return [c for c in cands if not any(c[0] + k in hit for k in (4, 8, 12))]
+for o, swpal, st, clr in exclusive_swap_spill_sites(IMG, CODE_RANGES):
+    struct.pack_into('<4I', IMG, o, swpal, st, clr, 0xD503201F)   # swpal[b|h]; <spill>; mov Ws, wzr; nop
+    stat('exclusive_swap_spill')
 def odd_sp_frames(img, ranges, md):
     """(sub offset, add offset, size) of stack frames whose size is not a multiple of 16: sub sp, sp, #imm, then within 64 instructions add sp, sp, #imm with the same imm. Horizon leaves stack
     alignment checking off for user code, Apple's kernel does not, so the first sp-based access in such a frame faults (SIGBUS, addr=0). Civilization VII's main has four hand-written blocks
@@ -1536,7 +1582,11 @@ obs += region_obs
 # +0x20 u32 step in vsyncs, or in the unit at +0x38 (host; 0 = not decided yet), +0x24 u32 a step the game fixes itself (BotW's VFR override; 0 = none), +0x28 u32 AoC's vsyncs per update, marked by
 # its first stub (0 = off), +0x30 u64 units stepped (the stubs; logged by the host to check the game's speed), +0x38 u32 the step's unit in ticks a second: 120 for a stub that
 # declares the FRAME_STEP_120 capability (Ocarina of Time's ratio stub; written by the loader, fixed for the run), 0 = vsyncs of 1/60 s, +0x40 u32 1 = the game's own dynamic resolution runs, 0 = its
-# stub holds full resolution (DM_DYNAMIC_RESOLUTION, written by the loader; the stub declares the DYNAMIC_RESOLUTION capability). Stub bodies assembled with clang
+# stub holds full resolution (DM_DYNAMIC_RESOLUTION, written by the loader; the stub declares the DYNAMIC_RESOLUTION capability).
+# With FRAME_STEP_VARIABLE the host publishes one aligned u64 at +0x300 (low f32: elapsed interval in 30 Hz units,
+# high u32: its carried whole-vsync count, zero pair selects the integer path). The guest latches the ratio at +0x30c,
+# may keep per-frame accounting at +0x308, and accumulates fractional seconds consumed at +0x18.
+# Breath of the Wild has one private 32-bit phase at +0x320 through +0x338 for each of its seven VFR ramps.
 # A build's stubs are FRAME_STEP[build ID](ctx) in its patches.py: ctx.here() / ctx.emit(word) assemble into the patch area, ctx.site(offset, original bytes) asserts a site and that it is
 # no rewrite site, ctx.put(offset, words, reason) writes it (listed with the cuts), ctx.state is the state page's offset, ctx.render_scale = n marks a render-scale stub that takes scales up to n (1: it only lowers the game's size),
 # ctx.step_max = n says the stubs hand the game steps of at most n vsyncs (its own interval logic stops there; 0 = FSTEP_MAX, 3), so the host holds frames and pays back at most n,
@@ -1611,9 +1661,9 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 
 # ---- Stubs (the modules whose patch file has STUBS of their build) ----
 # A fix of the game's own code that needs more instructions than its sites hold: STUBS[build ID](ctx) in its patches.py assembles them into the patch area and branches there from
-# its sites, with the frame step's ctx (here / emit / site / put / address, above) and no state page, so the host's pacing does not change (FRAME_STEP would also make the host take
-# the main for one with a frame step). ctx.unity_qs carries the existing Unity QualitySettings discovery, or None. A stub's code must hold nothing the rewriter would rewrite
-# (x18, svc, tpidr, exclusive pairs), since it is not scanned.
+# its sites, with here / emit / site / put / address as above. A game stub may use an installed frame step's ctx.state and declare controls for it. With no installed frame step
+# ctx.state is zero. ctx.unity_qs and ctx.unity_target carry the discovered Unity quality settings and targetFrameRate field, or None.
+# A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
 if BUILD_ID in STUBS or STUB_MATCH:
@@ -1622,15 +1672,18 @@ if BUILD_ID in STUBS or STUB_MATCH:
                               put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if STUB_MATCH else ''), 'stub'),
                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                               base=STUB_MATCH[1] if STUB_MATCH else 0, others=STUB_MATCH[2] if STUB_MATCH else {},
-                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'))
+                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'),
+                              state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
     (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(st)
+    assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+    RENDER_SCALE = st.render_scale
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
 for rule, base, others, found in SHARED_STUB_MATCHES:
     use_area(base)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'))
+                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 

@@ -73,10 +73,10 @@ static CHHapticPattern *simple_pattern(dm_haptic_level level, NSError **error) {
 // low band at 0.1-0.4 all race long: 0.45 leaves crashes and drifts). The mapping stays linear by default: the opposite need, low levels that
 // rotating motors do not render at all (Breath of the Wild's charged attack on an Xbox controller), is open (docs/reference/services.md)
 static float rumble_min;
-// DM_RUMBLE_GAIN (0 to RUMBLE_GAIN_MAX, default 1) scales the game's amplitudes before controller_level holds them to 1. A game written for the Switch 2's
-// actuators authors quiet, short effects: Ocarina of Time's hits and swings are 0.02-0.07 over about 60 ms and its charged spin attack 0.23, which a genuine
-// Switch Pro Controller on its rumble report renders 2-3 times too weak at 3 and right at 12 (issue #2148). 16 leaves a third more than that for weaker
-// controllers or quieter games. dm/games/settings.tsv's slider stops at the same value (test_launcher_settings)
+// DM_RUMBLE_GAIN (0 to RUMBLE_GAIN_MAX, default 1) scales the game's amplitudes before each route clamps to [0, 1] (controller_level or
+// dm_haptics_level). A game written for the Switch 2's actuators authors quiet, short effects: Ocarina of Time's hits and swings are 0.02-0.07 over
+// about 60 ms and its charged spin attack 0.23, which a genuine Switch Pro Controller on its rumble report renders 2-3 times too weak at 3 and right
+// at 12 (issue #2148). 16 leaves a third more than that for weaker controllers or quieter games. dm/games/settings.tsv's slider stops at the same value (test_launcher_settings)
 #define RUMBLE_GAIN_MAX 16.0f
 static float rumble_gain(const char *e, float current) {
     if (!e) return current;

@@ -1137,7 +1137,7 @@ static void test_shared_buffer_lifetime(void) {
 
 static PFNNVNDEVICEGETPROCADDRESSPROC nvn_loader(void) {
     unsigned long bytes;
-    const hle_force_ent *hooks = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    const hle_force_ent *hooks = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &bytes);
     for (unsigned long i = 0; i < bytes / sizeof *hooks; i++)
         if (!strcmp(hooks[i].name, "nvnBootstrapLoader"))
             return (PFNNVNDEVICEGETPROCADDRESSPROC)((PFNNVNBOOTSTRAPLOADERPROC)hooks[i].fn)("nvnDeviceGetProcAddress");
@@ -1251,6 +1251,59 @@ static void test_program_validation(void) {
     assert(!sh_read_row(row_bad, &parsed));
     char row_junk[] = "0123456789abcdef\tfrag\tr:0:2 t:u_uv=0:1:sampler2D:bad\tmain#0";
     assert(sh_read_row(row_junk, &parsed) && parsed.nt == 0);
+    sh_free(&parsed);
+
+    // GL shader manifest ABI and row parsing: accept LF, CRLF, and EOF headers, reject malformed terminators and rows.
+    const char *good_abis[] = {
+        "# GL shader ABI 2\n", "# GL shader ABI 2\r\n",
+        "# GL shader ABI 3\n", "# GL shader ABI 3\r\n", "# GL shader ABI 3",
+    };
+    for (size_t i = 0; i < sizeof good_abis / sizeof *good_abis; i++) {
+        FILE *f = tmpfile(); assert(f);
+        assert(fputs(good_abis[i], f) != EOF);
+        assert(fseek(f, 0, SEEK_SET) == 0);
+        assert(sh_read_abi(f));
+        fclose(f);
+    }
+    const char *bad_abis[] = {
+        "", "# GL shader ABI 1\n", "# GL shader ABI 4\n", "# GL shader ABI 3\r",
+        "# GL shader ABI 3\rgarbage\n", "# GL shader ABI 3\r\r\n", "# GL shader ABI 30\n", "# GL shader ABI 3 \n",
+        "# GL shader ABI 3                                                                \n",
+    };
+    for (size_t i = 0; i < sizeof bad_abis / sizeof *bad_abis; i++) {
+        FILE *f = tmpfile(); assert(f);
+        assert(fputs(bad_abis[i], f) != EOF);
+        assert(fseek(f, 0, SEEK_SET) == 0);
+        assert(!sh_read_abi(f));
+        fclose(f);
+    }
+    FILE *crlf_table = tmpfile(); assert(crlf_table);
+    assert(fputs("# GL shader ABI 3\r\n\r\n# comment\r\n"
+                 "0123456789abcdef\tfrag\tr:0:4 t:u_y=0:1:sampler2D\r\n"
+                 "fedcba9876543210\tfrag\tr:0:4 t:u_uv=2:3:sampler2D:1 m:blk.x=0:0:vec4:0:0:0:1\r\n", crlf_table) != EOF);
+    assert(fseek(crlf_table, 0, SEEK_SET) == 0);
+    assert(sh_read_abi(crlf_table));
+    char tline[256];
+    assert(fgets(tline, sizeof tline, crlf_table) && !sh_chomp(tline));
+    assert(fgets(tline, sizeof tline, crlf_table) && sh_chomp(tline) && tline[0] == '#');
+    assert(fgets(tline, sizeof tline, crlf_table) && sh_read_row(tline, &parsed) && parsed.nt == 1 && parsed.t[0].type == T_SAMP2D);
+    sh_free(&parsed);
+    assert(fgets(tline, sizeof tline, crlf_table) && sh_read_row(tline, &parsed) &&
+           parsed.nt == 1 && parsed.t[0].unit == 1 && parsed.nm == 1 && parsed.m[0].row_major == 1);
+    sh_free(&parsed);
+    fclose(crlf_table);
+    char row_crlf4[] = "0123456789abcdef\tfrag\tr:0:4 t:u_y=0:1:sampler2D t:u_uv=2:3:sampler2D:1\tmain#0\r\n";
+    assert(sh_read_row(row_crlf4, &parsed) && parsed.nt == 2 && parsed.t[0].type == T_SAMP2D && parsed.t[1].unit == 1);
+    sh_free(&parsed);
+    char row_short_crlf[] = "0123456789abcdef\tfrag\r\n";
+    assert(!sh_read_row(row_short_crlf, &parsed));
+    char row_cr_prefix[] = "\r0123456789abcdef\tfrag\tr:-1:0\r\n";
+    assert(sh_chomp(row_cr_prefix) > 0 && !sh_read_row(row_cr_prefix, &parsed));
+    char row_bare_cr[] = "0123456789abcdef\tfrag\tr:0:2 t:u_uv=0:1:sampler2D:1\r";
+    assert(sh_read_row(row_bare_cr, &parsed) && parsed.nt == 0);
+    sh_free(&parsed);
+    char row_embed_cr[] = "0123456789abcdef\tfrag\tr:0:2 t:u_y=0:1:sampler2D\rbad\tmain#0\n";
+    assert(sh_read_row(row_embed_cr, &parsed) && parsed.nt == 1 && parsed.t[0].type == T_OTHER);
     sh_free(&parsed);
 
     // GL_TEXTURE_SWIZZLE_RGBA sets all four channels via glTexParameteriv and glTexParameterfv.
@@ -2860,6 +2913,99 @@ static void test_framebuffer_completeness(void) {
     puts("GL framebuffer completeness: OK");
 }
 
+static void assert_win_textures_zeroed(uint32_t w, uint32_t h) {
+    size_t col_bytes = (size_t)w * h * 4, d_bytes = (size_t)w * h * sizeof(float), s_bytes = (size_t)w * h;
+    id<MTLBuffer> cbuf = [g_dev newBufferWithLength:col_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dbuf = [g_dev newBufferWithLength:d_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> sbuf = [g_dev newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
+    assert(cbuf && dbuf && sbuf);
+    for (int i = 0; i < NWIN; i++) {
+        memset(cbuf.contents, 0xaa, col_bytes);
+        id<MTLCommandBuffer> cb = [g_q commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:g_win.col[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                  toBuffer:cbuf destinationOffset:0 destinationBytesPerRow:(size_t)w * 4 destinationBytesPerImage:col_bytes];
+        if (i == 0) {
+            memset(dbuf.contents, 0, d_bytes);
+            memset(sbuf.contents, 0x55, s_bytes);
+            [b copyFromTexture:g_win.ds sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                      toBuffer:dbuf destinationOffset:0 destinationBytesPerRow:(size_t)w * sizeof(float) destinationBytesPerImage:d_bytes
+                       options:MTLBlitOptionDepthFromDepthStencil];
+            [b copyFromTexture:g_win.ds sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                      toBuffer:sbuf destinationOffset:0 destinationBytesPerRow:w destinationBytesPerImage:s_bytes
+                       options:MTLBlitOptionStencilFromDepthStencil];
+        }
+        [b endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        const uint8_t *cp = cbuf.contents;
+        for (size_t k = 0; k < col_bytes; k++) assert(cp[k] == 0);
+        if (i == 0) {
+            const float *dp = dbuf.contents;
+            const uint8_t *sp = sbuf.contents;
+            for (size_t k = 0; k < (size_t)w * h; k++) assert(dp[k] == 1.0f && sp[k] == 0);
+        }
+    }
+}
+
+static void test_window_surface_zero_init(void) {
+    dev_init();
+    EGLDisplay d = (EGLDisplay)&g_egl;
+    // Dirty a 16x16 window surface, then resize to 24x24 and read before any draw or glClear.
+    g_test_vi_w = 16; g_test_vi_h = 16;
+    EGLSurface s1 = h_eglCreateWindowSurface(d, NULL, NULL, NULL); assert(s1);
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    h_glClearColor(1, 0, 1, 1);
+    h_glClear(GL_COLOR_BUFFER_BIT);
+    h_glFinish();
+
+    g_test_vi_w = 24; g_test_vi_h = 24;
+    EGLSurface s2 = h_eglCreateWindowSurface(d, NULL, NULL, NULL); assert(s2);
+    assert(g_win.made && g_win.w == 24 && g_win.h == 24);
+    uint8_t px[24 * 24 * 4];
+    memset(px, 0xcc, sizeof px);
+    h_glReadPixels(0, 0, 24, 24, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    for (size_t i = 0; i < sizeof px; i++) assert(px[i] == 0);
+    assert_win_textures_zeroed(24, 24);
+
+    // Lazy win_make inside eglSwapBuffers (dm_gfx_enter already held) must initialize without nesting.
+    g_win.made = 0;
+    g_test_vi_w = 12; g_test_vi_h = 12;
+    assert(h_eglSwapBuffers(d, s2) == EGL_TRUE);
+    assert(g_win.made && g_win.w == 12 && g_win.h == 12);
+    h_glFinish();
+    assert_win_textures_zeroed(12, 12);
+
+    // Lazy win_make from fb_color while an offscreen FBO render pass is open must end that pass first.
+    GLuint fb = 0, tex = 0;
+    h_glGenFramebuffers(1, &fb);
+    h_glGenTextures(1, &tex);
+    h_glBindTexture(GL_TEXTURE_2D, tex);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    assert(pass_ensure() && P.open && P.fb == fb);
+    h_glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    g_win.made = 0;
+    g_test_vi_w = 8; g_test_vi_h = 8;
+    uint8_t px8[8 * 8 * 4];
+    memset(px8, 0xee, sizeof px8);
+    h_glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, px8);
+    for (size_t i = 0; i < sizeof px8; i++) assert(px8[i] == 0);
+    assert_win_textures_zeroed(8, 8);
+
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    h_glDeleteFramebuffers(1, &fb);
+    h_glBindTexture(GL_TEXTURE_2D, 0);
+    h_glDeleteTextures(1, &tex);
+    h_glClearColor(0, 0, 0, 0);
+    assert(h_eglDestroySurface(d, s1) && h_eglDestroySurface(d, s2));
+    g_test_vi_w = g_test_vi_h = 0;
+    assert(h_glGetError() == GL_NO_ERROR);
+    puts("GL window surface zero-init: OK");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
@@ -3013,7 +3159,7 @@ int main(int argc, char **argv) {
     test_fate_calls();
     test_fixed_function(!cpu);
     if (!cpu) {
-        test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear(); test_framebuffer_attachment_ownership(); test_framebuffer_completeness();
+        test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear(); test_framebuffer_attachment_ownership(); test_framebuffer_completeness(); test_window_surface_zero_init();
         int gl_ticks0 = atomic_load(&g_gl_frame_ticks);
         assert(h_eglSwapBuffers(NULL, NULL) == EGL_TRUE && h_eglSwapBuffers(NULL, NULL) == EGL_TRUE);
         assert(atomic_load(&g_gl_frame_ticks) == gl_ticks0 + 2);
@@ -3021,7 +3167,7 @@ int main(int argc, char **argv) {
     if (fixture) test_argument_buffers(fixture);
 
     unsigned long sz;
-    const hle_ent *sec = (const hle_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swhle", &sz);
+    const hle_ent *sec = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &sz);
     unsigned count = 0;
     for (unsigned long i = 0; i < sz / sizeof *sec; i++)
         if (!strncmp(sec[i].name, "gl", 2)) {

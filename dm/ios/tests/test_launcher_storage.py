@@ -16,6 +16,21 @@ import pack_app
 import settings
 
 
+class SettingSymbolTests(unittest.TestCase):
+    def test_every_setting_has_its_symbol(self):
+        """The shared Switch-style rows (Symbols.rows in dm/ios/Sources/LauncherRow.swift) draw a symbol before every setting:
+        every row of settings.tsv (Mac and iOS) has one, and the table names no variable the list lacks."""
+        import re
+        swift = (REPO / 'dm/ios/Sources/LauncherRow.swift').read_text()
+        table = swift[swift.index('enum Symbols {'):]
+        symbols = dict(re.findall(r'"(DM_[A-Z0-9_]+)": "([a-z0-9.]+)"', table[:table.index('\n}\n')]))
+        rows = [line.split('\t') for line in (REPO / 'dm/games/settings.tsv').read_text().splitlines() if line and not line.startswith('#')]
+        all_vars = {r[0] for r in rows}
+        self.assertGreater(len(all_vars), 10)
+        self.assertEqual(sorted(all_vars - set(symbols)), [], 'a setting in settings.tsv has no symbol in Symbols.rows')
+        self.assertEqual(sorted(set(symbols) - all_vars), [], 'Symbols.rows names a variable no row of settings.tsv sets')
+
+
 @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs the macOS Swift toolchain')
 class LauncherStorageTests(unittest.TestCase):
     def test_only_changed_choices_are_stored(self):
@@ -27,18 +42,24 @@ class LauncherStorageTests(unittest.TestCase):
                 (tmp / 'launcher.json').write_text(json.dumps(settings.build('01007EF00011E000', tmp / 'patched', tmp / 'control.nacp')))
                 with patch.dict(os.environ, {'SETTINGS_PLATFORM': 'mac'}):   # the Mac window's list: Display mode, the render scale's base size
                     (tmp / 'launcher_mac.json').write_text(json.dumps(settings.build('01007EF00011E000', tmp / 'patched', tmp / 'control.nacp')))
-            exe = tmp / 'launcher_storage_check'
-            sync, sync_apple, lan, km, pads = tmp / 'save_sync.o', tmp / 'save_sync_apple.o', tmp / 'lan_discovery.o', tmp / 'keymap_bridge.o', tmp / 'pad_bridge.o'
-            # the window's cloud-save check calls the host's save_sync_report (save_sync.o + save_sync_apple.o), LAN play dm_lan_* (lan_discovery.o), its keyboard map keymap_bridge.c's
-            # dm_km_* and the controllers pad_bridge.m's, which the app links the same way (dm/mac/pack_app.py)
-            for obj, src in ((sync, REPO / 'dm/host/save_sync.c'), (sync_apple, REPO / 'dm/host/save_sync_apple.m'), (lan, REPO / 'dm/host/lan_discovery.m'),
-                             (km, REPO / 'dm/mac/keymap_bridge.c'), (pads, REPO / 'dm/mac/pad_bridge.m')):
-                extra = ['-fobjc-arc'] if src.suffix == '.m' else []
-                compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', *extra, '-I', str(REPO / 'dm/host'), '-c', '-o', str(obj), str(src)], capture_output=True, text=True, timeout=300)
+            exe, sync, sync_apple, lan, users = tmp / 'launcher_storage_check', tmp / 'save_sync.o', tmp / 'save_sync_apple.o', tmp / 'lan_discovery.o', tmp / 'hle_account_users.o'
+            # the window's cloud-save check calls the host's save_sync_report_user, which the app links as save_sync.o + save_sync_apple.o (dm/mac/pack_app.py)
+            # LAN play calls dm_lan_*; local accounts call dm_account_* (dm/host/hle_account_users.c)
+            compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', '-I', str(REPO / 'dm/host'), '-c', '-o', str(sync), str(REPO / 'dm/host/save_sync.c')], capture_output=True, text=True, timeout=300)
+            self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
+            compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', '-fobjc-arc', '-I', str(REPO / 'dm/host'), '-c', '-o', str(sync_apple), str(REPO / 'dm/host/save_sync_apple.m')], capture_output=True, text=True, timeout=300)
+            self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
+            compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', '-fobjc-arc', '-I', str(REPO / 'dm/host'), '-c', '-o', str(lan), str(REPO / 'dm/host/lan_discovery.m')], capture_output=True, text=True, timeout=300)
+            self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
+            compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', '-I', str(REPO / 'dm/host'), '-c', '-o', str(users), str(REPO / 'dm/host/hle_account_users.c')], capture_output=True, text=True, timeout=300)
+            self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
+            km, pads = tmp / 'keymap_bridge.o', tmp / 'pad_bridge.o'
+            for src, obj in [('keymap_bridge.c', km), ('pad_bridge.m', pads)]:
+                compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', *(['-fobjc-arc'] if src.endswith('.m') else []), '-I', str(REPO / 'dm/host'), '-c', '-o', str(obj), str(REPO / 'dm/mac' / src)], capture_output=True, text=True, timeout=300)
                 self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
             compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'swiftc', '-swift-version', '5', '-parse-as-library', '-module-cache-path', str(tmp / 'module-cache'),
                             '-o', str(exe), *map(str, pack_app.swift_sources()),
-                            str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_storage_check.swift')), str(sync), str(sync_apple), str(lan), str(km), str(pads),
+                            str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_storage_check.swift')), str(sync), str(sync_apple), str(lan), str(users), str(km), str(pads),
                             '-framework', 'Foundation', '-framework', 'Network', '-framework', 'GameController', '-framework', 'IOKit'],
                             capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)

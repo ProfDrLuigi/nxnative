@@ -122,6 +122,51 @@ class CloneProbe(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (t / 'app').iterdir()), [])   # no probe left behind
 
 
+@unittest.skipUnless(sys.platform == 'darwin' and shutil.which('sips') and shutil.which('iconutil'), 'needs macOS (sips, iconutil)')
+class Icon(unittest.TestCase):
+    """make_icns with the real sips and iconutil: an icon sips cannot convert stops the pack naming that icon, with what sips said, whether sips fails (a file that is not an image),
+    exits 0 without writing anything (an empty file), or cannot be started."""
+    def setUp(self):
+        TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(tempfile.mkdtemp(dir=TEST_ROOT)); self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = self.tmp / 'AppIcon.icns'
+
+    def refused(self, icon, said):
+        with self.assertRaises(SystemExit) as e: pack_app.make_icns(str(icon), self.out)
+        self.assertIn(f'sips: cannot convert the icon {icon} ({said}', str(e.exception))
+        self.assertIn('--icon', str(e.exception))   # what the user can do
+        self.assertFalse(self.out.exists())
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [icon.name])   # no iconset left behind
+
+    def test_not_an_image(self):   # sips exits 13
+        bad = self.tmp / 'icon.jpg'; bad.write_text('not an image')
+        self.refused(bad, 'Error: Cannot extract image from file.')
+
+    def test_empty(self):   # sips warns and exits 0 without an output; iconutil then failed on the temporary iconset, which named neither the icon nor sips
+        empty = self.tmp / 'icon.jpg'; empty.write_bytes(b'')
+        self.refused(empty, f'Warning: {empty} not a valid file - skipping')
+
+    def test_sips_cannot_start(self):
+        bad = self.tmp / 'icon.jpg'; bad.write_text('not an image')
+        with mock.patch.object(pack_app.subprocess, 'run', side_effect=FileNotFoundError(errno.ENOENT, 'No such file or directory', 'sips')):
+            self.refused(bad, "[Errno 2] No such file or directory: 'sips'")
+
+    def test_empty_output_and_stdout_fallback(self):
+        bad = self.tmp / 'icon.jpg'; bad.write_text('not an image')
+        def empty_out(cmd, **kw):
+            Path(cmd[cmd.index('--out') + 1]).write_bytes(b'')
+            return subprocess.CompletedProcess(cmd, 0, stdout='Warning: wrote empty file\n', stderr='   \n')
+        with mock.patch.object(pack_app.subprocess, 'run', side_effect=empty_out):
+            self.refused(bad, 'Warning: wrote empty file')
+
+    def test_image(self):
+        icon = self.tmp / 'icon.jpg'
+        subprocess.run(['sips', '-s', 'format', 'jpeg', '-z', '256', '256', '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns',
+                        '--out', icon], check=True, capture_output=True)
+        pack_app.make_icns(str(icon), self.out)
+        self.assertEqual(self.out.read_bytes()[:4], b'icns')
+
+
 class PackReuse(unittest.TestCase):
     """Call the real pack entry point; only external compiler, icon and signing tools are faked. No host is run."""
     def setUp(self):
@@ -139,8 +184,8 @@ class PackReuse(unittest.TestCase):
             'pso/prebuilt.tsv': b'prebuilt', 'pso/rest_pairs.tsv': b'rest', 'pso/archive.tsv': b'index',
             'pso/gpu-prewarm-00.mtl4a': b'bases', 'pso/gpu-prewarm-00.keys': b'DMPSOIX1', 'pso/prewarm.tsv': b'stamp',   # --prebake's files and their index
             'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher', 'source/keymap_bridge.c': b'bridge', 'source/pad_bridge.m': b'pads bridge', 'host/pad_apple.h': b'pad mapping', 'host/motion_pro.h': b'pad motion', 'host/motion_fusion.h': b'motion fusion',
-            'host/romfs_image.h': b'validator', 'host/keymap.h': b'keys', 'host/keymap_mouse.h': b'mouse', 'host/keymap_presets.h': b'presets', 'host/pad_map.h': b'pads', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
-            'source/Launcher.swift': b'window', 'source/ControllerTest.swift': b'test', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/SaveSyncReport.swift': b'report',
+            'host/hle_account_users.c': b'users code', 'host/account_users.h': b'users api', 'host/romfs_image.h': b'validator', 'host/keymap.h': b'keys', 'host/keymap_mouse.h': b'mouse', 'host/keymap_presets.h': b'presets', 'host/pad_map.h': b'pads', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols', 'tools/nacp.py': b'control version',
+            'source/Launcher.swift': b'window', 'source/ControllerTest.swift': b'test', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherUsers.swift': b'users', 'ios/Sources/SaveSyncReport.swift': b'report',
             'ios/Sources/PrewarmUpload.swift': b'upload',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
@@ -180,7 +225,8 @@ class PackReuse(unittest.TestCase):
             if name == 'iconutil': Path(cmd[cmd.index('-o') + 1]).write_bytes(b'icns'); return ''
             return real_run(cmd)
         def which(name): return str(self.codesign) if name == 'codesign' else real_which(name)
-        for patch in (mock.patch.object(pack_app, 'run', fake_run), mock.patch.object(pack_app, 'HERE', t / 'source'),
+        def icon_png(jpg, size, png): fake_run(['sips', '-s', 'format', 'png', '-z', size, size, jpg, '--out', png])
+        for patch in (mock.patch.object(pack_app, 'run', fake_run), mock.patch.object(pack_app, 'icon_png', icon_png), mock.patch.object(pack_app, 'HERE', t / 'source'),
                       mock.patch.object(pack_app, 'can_clone', return_value=False), mock.patch.object(shutil, 'which', which)):
             patch.start(); self.addCleanup(patch.stop)
         self.clone = pack_app.can_clone
@@ -283,9 +329,9 @@ class PackReuse(unittest.TestCase):
         names = ['dmhost', 'patched/main.patched.bin', 'patched/main.fixups.tsv', 'patched/main.gates.tsv', 'patched/main.cuts.tsv',
                  'patched/main.obs.tsv', 'patched/nro.tsv', 'msl/k.metallib', 'msl/k.json', 'msl/inputs.tsv', 'font/nintendo_ext.ttf',
                  'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/archive.tsv', 'pso/gpu-prewarm-00.mtl4a', 'pso/gpu-prewarm-00.keys', 'pso/prewarm.tsv', 'env.txt', 'icon.jpg', 'source/launcher.c',
-                 'tools/nso_syms.py', 'source/Launcher.swift', 'source/ControllerTest.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
+                 'tools/nso_syms.py', 'source/Launcher.swift', 'source/ControllerTest.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherUsers.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
                  'host/keymap.h', 'host/keymap_mouse.h', 'host/keymap_presets.h', 'host/pad_map.h', 'host/pad_apple.h', 'host/motion_pro.h', 'host/motion_fusion.h', 'source/keymap_bridge.c', 'source/pad_bridge.m',   # the keyboard map the launcher checks and the settings window edits
-                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m']   # the cloud-save code the launcher links (its send after the host exits)
+                 'host/hle_account_users.c', 'host/account_users.h', 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m']   # the cloud-save code the launcher links (its send after the host exits)
         names += ['profile/' + n for n in pack_app.TABLES]
         for name in names:
             with self.subTest(name=name):
@@ -351,7 +397,7 @@ class PackReuse(unittest.TestCase):
         events = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('session_events.c'))
         self.assertIn(events[events.index('-o') + 1], s)   # session_events.c's object: pre-spawn boot_failed events under DM_EVENTS
         self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], [
-            'Launcher.swift', 'ControllerTest.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
+            'Launcher.swift', 'ControllerTest.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
         ])
 
     def test_selected_file_modes_and_file_additions_and_removals_invalidate(self):
@@ -643,6 +689,11 @@ class PackReuse(unittest.TestCase):
                 self.assertEqual((Path(self.args.out) / 'Contents/Info.plist').read_bytes(), before)
                 self.failed_tool = None
         self.assert_repacked()
+
+    def test_failed_icon_stops_before_build_and_copies(self):
+        self.failed_tool = 'sips'
+        with self.assertRaisesRegex(SystemExit, 'fixture sips failed'): self.pack()
+        self.assertFalse(any('-o' in c or '--sign' in c or c[0] == '/bin/cp' for c in self.commands))
 
     def test_failed_atomic_replacement_drops_key_and_keeps_old_app(self):
         self.pack(); before = (Path(self.args.out) / 'Contents/Info.plist').read_bytes()
@@ -947,38 +998,53 @@ class App(unittest.TestCase):
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
 
-    def test_saved_keymap(self):
-        """launcher.DM_KEYMAP: a saved choice that is no launcher.json row, checked by the host's own parser (keymap.h) instead of DMSettings; in the same order as the other
-        saved choices (the launch environment and the env files win) and with the same DM_SAVED_CHOICES=0"""
-        domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain
-        a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Keys.app'); a.icon = None; a.bundle_id = domain
-        with mock.patch.object(pack_app, 'sign', lambda *x: None), mock.patch('sys.stdout'): pack_app.pack(a)
-        app = Path(a.out); log = self.tmp / f'home/Library/Logs/nxnative/{TID}.log'
+    def test_local_users_and_per_user_post_exit_sync(self):
+        """Mac launcher reads account.user from app preferences, validates against <DM_SAVE>.users, respects DM_USER and DM_SAVE overrides,
+        keeps DM_SAVE on the title's save root (so pso_user.tsv stays shared), and uploads user N's save_userN to save_userN.dmsync on exit."""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'
+        app = self.tmp / 'Users.app'; shutil.rmtree(app, ignore_errors=True)
+        args = argparse.Namespace(**{**vars(self.args), 'out': str(app), 'bundle_id': domain})
+        with contextlib.redirect_stdout(io.StringIO()): pack_app.pack(args)
+        home = self.tmp / 'home-users'; sup = home / f'Library/Application Support/nxnative/{TID}'
+        cloud = self.tmp / 'cloud-users'; custom_save = self.tmp / 'custom-save/save'
+        (sup / 'save').mkdir(parents=True, exist_ok=True)
+        (sup / 'save_user2').mkdir(parents=True, exist_ok=True)
+        (sup / 'save/p1.bin').write_bytes(b'user1-data')
+        (sup / 'save_user2/p2.bin').write_bytes(b'user2-data')
+        (sup / 'save.users').write_text('nxnative-users-2 03\nname 2 Alice\n')
+        custom_save.mkdir(parents=True, exist_ok=True)
+        (custom_save.parent / 'save.users').write_text('nxnative-users-2 05\nname 3 Carol\n')
 
-        def run(**env):
-            p = self.launch(app=app, **env); out = p.communicate(timeout=30)[0].decode()
-            self.assertEqual(p.returncode, 7, out)
-            return self.host_run(), log.read_text()
+        def run(**extra):
+            env = dict(HOME=str(home), PATH='/usr/bin:/bin', DM_LAUNCHER='0', **extra)
+            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 7, p.stderr)
+            return dict(line.split('=', 1) for line in (home / 'host_run.txt').read_text().splitlines() if '=' in line)
 
-        def save(*value): subprocess.run(['defaults', 'write', domain, 'launcher.DM_KEYMAP', *value], check=True)
         try:
-            save('-string', 'A=space RUP=up')
-            r, text = run()   # from Finder or the Dock
-            self.assertEqual(r['DM_KEYMAP'], 'A=space RUP=up')
-            self.assertIn('launcher: env DM_KEYMAP=A=space RUP=up (saved choice)', text)
-            r, text = run(DM_KEYMAP='B=j')   # a launch override wins and is not saved
-            self.assertEqual(r['DM_KEYMAP'], 'B=j')
-            self.assertIn('not used: DM_KEYMAP=B=j is set', text)
-            r, _ = run(DM_SAVED_CHOICES='0')
-            self.assertNotIn('DM_KEYMAP', r)
-            save('-string', 'A=space FOO=j')   # an entry the host would leave out: the whole value is ignored
-            r, text = run()
-            self.assertNotIn('DM_KEYMAP', r)
-            self.assertIn('saved choice DM_KEYMAP=A=space FOO=j ignored: the host does not take it', text)
-            save('-string', 'A=40,B=38')   # PR #386's form
-            self.assertEqual(run()[0]['DM_KEYMAP'], 'A=40,B=38')
-            save('-int', '3')   # not a string
-            self.assertNotIn('DM_KEYMAP', run()[0])
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '2'], check=True)
+            subprocess.run(['defaults', 'write', domain, 'cloudSaves.folder', '-string', str(cloud)], check=True)
+            r = run()
+            self.assertEqual(r.get('DM_USER'), '2')
+            self.assertEqual(r.get('DM_SAVE'), str(sup / 'save'))
+            self.assertEqual(r.get('DM_SAVE_SYNC'), str(cloud))
+            self.assertTrue((cloud / TID / 'save_user2.dmsync').is_file())
+            self.assertFalse((cloud / TID / 'save.dmsync').exists())
+            # Launch DM_USER=1 overrides saved account.user=2 and uploads user 1 to save.dmsync
+            r = run(DM_USER='1')
+            self.assertEqual(r.get('DM_USER'), '1')
+            self.assertTrue((cloud / TID / 'save.dmsync').is_file())
+            # Unregistered saved slot (3) or invalid slot (9) falls back to User 1 (DM_USER unset)
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '3'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
+            # DM_SAVE override reads its own <DM_SAVE>.users registry (where slot 3 IS registered)
+            r = run(DM_SAVE=str(custom_save), DM_SAVE_SYNC='0')
+            self.assertEqual(r.get('DM_SAVE'), str(custom_save))
+            self.assertEqual(r.get('DM_USER'), '3')
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '9'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
         finally:
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)

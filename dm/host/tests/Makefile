@@ -39,6 +39,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_audren_work
 	$(B)/t_audren_layout
 	$(B)/t_swkbd
+	$(B)/t_err
 	$(B)/t_altstack
 	$(B)/t_crash_diag
 	TMPDIR="$(abspath $(B))" $(B)/t_memstat
@@ -83,6 +84,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
+	$(B)/t_err_dialog_mac
 	$(B)/t_ctrl_prompt
 	$(B)/t_keymap
 	$(B)/t_motion_pro
@@ -103,6 +105,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_front_present
 	$(B)/t_front_hdr
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
+	$(B)/t_fs_archive
 	$(B)/t_nro
 	$(B)/t_symbols
 	$(B)/t_gates
@@ -169,6 +172,10 @@ $(B)/t_cheats: t_cheats.c $(B)/t_cheats_os.o ../hle_cheats.c ../code_write.h ../
 .PHONY: cheats
 cheats: $(B)/t_cheats
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats
+# archive members of mod folders (hle_fs.c vf_open, arh1.h): synthetic ARH1 archives, overlays, cache bounds and lifetimes
+run: $(B)/t_fs_archive
+$(B)/t_fs_archive: t_fs_archive.c t_fs_stub.c ../hle_fs.c ../arh1.h ../hle_account_users.c ../account_users.h ../romfs_image.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_fs_archive.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c
 $(B)/t_exl: t_exl.c memory_profile/game_profile.h ../hle_exl.c ../hle_svc.c ../code_write.h ../hle.h ../dm.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Imemory_profile -I.. -framework CoreFoundation -o $@ t_exl.c
 .PHONY: exl
@@ -280,6 +287,9 @@ $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c
 $(B)/t_swkbd: t_swkbd.c ../hle_swkbd.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_swkbd.c ../hle_swkbd.c
+run: $(B)/t_err
+$(B)/t_err: t_err.c ../hle_err.c ../hle_bigstack.c ../front.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_err.c ../hle_err.c ../hle_bigstack.c
 run: $(B)/t_bigstack
 run: web-stack web-apple
 .PHONY: web-stack web-apple
@@ -324,6 +334,15 @@ $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 run: $(B)/t_net_resolve
 $(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_resolve.c
+# Online-mode TLS (DM_NETWORK=online, hle_ssl.c, hle_ssl_apple.m) against a local test server (test_ssl_transport.py); `offline` and `lan` check offline answers
+run: ssl
+.PHONY: ssl
+ssl: $(B)/t_ssl
+	$(B)/t_ssl offline $(QUIET)
+	$(B)/t_ssl lan $(QUIET)
+	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
+$(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
 run: $(B)/t_ldn
 $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
@@ -381,6 +400,9 @@ $(B)/t_home_quit: t_home_quit.c ../home_quit.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_home_quit.c
 $(B)/t_home_quit_mac: t_home_quit_mac.m ../home_quit_mac.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_home_quit_mac.m -framework Cocoa -framework QuartzCore
+run: $(B)/t_err_dialog_mac
+$(B)/t_err_dialog_mac: t_err_dialog_mac.m ../err_dialog_mac.h ../front_mac_input.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_err_dialog_mac.m -framework Cocoa
 run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_ctrl_prompt.c
@@ -579,7 +601,7 @@ asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
 TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span
-TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ldn t_account t_nfc
+TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
@@ -591,6 +613,9 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_net
 	$(B)/t_net --online
 	$(B)/t_net_resolve
+	$(B)/t_ssl offline
+	$(B)/t_ssl lan
+	$(PYTHON) test_ssl_transport.py $(B)/t_ssl
 	$(B)/t_ldn
 	$(B)/t_audio
 	$(B)/t_audio_in
