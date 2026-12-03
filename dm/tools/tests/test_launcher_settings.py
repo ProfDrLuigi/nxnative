@@ -200,7 +200,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_PAD_STICK_DZ', 'DM_PAD_STICK_SENS'})   # Mac-only Display mode, NVN texture filtering and controllers in the background
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_PAD_STICK_DZ', 'DM_PAD_STICK_SENS', 'DM_PICTURE_FIT', 'DM_STICK_MOTION', 'DM_RUMBLE_HOLD', 'DM_RUMBLE_CURVE', 'DM_RUMBLE_SHARPNESS'})   # Mac-only Display mode, NVN texture filtering and controllers in the background
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
