@@ -27,7 +27,14 @@ public final class AppState {
     // Active sheets / panels
     public var selectedGameForSheet: GameBundle?
     public var showingSettingsSheet = false
+    public var showingUpdateSheet = false
     public var showEnvironmentPanel = false
+
+    // App Updater
+    public let currentAppVersion: String
+    public let currentAppBuildNumber: UInt64?
+    public var updateStatus: AppUpdateStatus = .idle
+    private var updateTask: Task<Void, Never>?
 
     // Configuration (persisted in UserDefaults)
     public var repoRootPath: String {
@@ -127,6 +134,10 @@ public final class AppState {
     }
 
     public init() {
+        let appVer = AppUpdater.currentAppVersion()
+        self.currentAppVersion = appVer.shortVersion
+        self.currentAppBuildNumber = appVer.buildNumber
+
         let bundledRes = RepoLocator.bundledResources()
         self.hasBundledRepo = bundledRes != nil
         let bundledDest = RepoLocator.defaultBundledRepoDestination()
@@ -177,7 +188,7 @@ public final class AppState {
         self.buildsFolder = UserDefaults.standard.string(forKey: Keys.buildsFolder) ?? ""
 
         self.buildConfig.keysPath = resolvedKeys
-        if savedKeys.isEmpty && !resolvedKeys.isEmpty {
+        if !resolvedKeys.isEmpty && resolvedKeys != savedKeys {
             UserDefaults.standard.set(resolvedKeys, forKey: Keys.defaultKeys)
         }
         refreshLibrary()
@@ -186,6 +197,7 @@ public final class AppState {
         } else {
             runHealthCheck()
         }
+        checkForUpdates(userInitiated: false)
     }
 
     public var repoRootURL: URL? {
@@ -517,16 +529,97 @@ public final class AppState {
         }
     }
 
-    /// Rebuilds `game` with the settings it was last built with from the GUI, over the app in place: now, or after the builds
-    /// already queued. False when there are none (the game was built from Terminal, or before this GUI saved them): it then
-    /// has to be built once from the builder.
+    /// Games whose freshness is behind the checkout (stale shaders or older commit).
+    public var outdatedGames: [GameBundle] {
+        games.filter { freshness[$0.id]?.isOutdated == true }
+    }
+
+    private var effectiveKeysPath: String {
+        let candidate = buildConfig.keysPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferred = candidate.isEmpty ? defaultKeysPath.trimmingCharacters(in: .whitespacesAndNewlines) : candidate
+        if let resolved = RepoLocator.autoDetectProdKeys(savedPath: preferred.isEmpty ? nil : preferred) {
+            return resolved
+        }
+        return preferred
+    }
+
+    /// Rebuilds `game` with its saved build settings (from `last_build.json` or GUI history), over the app in place:
+    /// now, or after the builds already queued.
     @discardableResult
-    public func rebuild(_ game: GameBundle) -> Bool {
-        guard !runningGameIDs.contains(game.id),
-              let saved = buildHistory.load(titleID: game.titleID),
-              let config = buildHistory.rebuildConfig(titleID: game.titleID, appURL: game.appURL) else { return false }
+    public func rebuild(_ game: GameBundle) -> RebuildAttempt {
+        guard !runningGameIDs.contains(game.id) else { return .running }
+        guard let saved = buildHistory.load(titleID: game.titleID),
+              let config = buildHistory.rebuildConfig(
+                titleID: game.titleID,
+                appURL: game.appURL,
+                fallbackKeysPath: effectiveKeysPath
+              ) else {
+            return .noSavedBuild
+        }
+        let input = saved.inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard FileManager.default.fileExists(atPath: input) else {
+            return .missingInput(input)
+        }
         enqueue(QueuedBuild(title: game.name, config: config, remember: saved, appPath: game.appURL.path))
+        return .queued
+    }
+
+    /// Rebuilds `game` over its app in place using a newly chosen source folder or `.nup` file, remembering it on success.
+    @discardableResult
+    public func rebuild(_ game: GameBundle, withInputPath inputPath: String) -> Bool {
+        guard !runningGameIDs.contains(game.id) else { return false }
+        let trimmed = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var remember = buildHistory.load(titleID: game.titleID) ?? BuildJobConfig()
+        remember.inputPath = trimmed
+        remember.platform = .macApp
+        remember.outputPath = ""
+        if remember.keysPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remember.likelyRequiresKeys {
+            remember.keysPath = effectiveKeysPath
+        }
+        var config = remember
+        config.outputPath = game.appURL.path
+        enqueue(QueuedBuild(title: game.name, config: config, remember: remember, appPath: game.appURL.path))
         return true
+    }
+
+    /// Queues rebuilds for all eligible games (or only outdated ones), skipping running, already-queued, or unconfigured games.
+    public func rebuildAll(outdatedOnly: Bool) -> RebuildBatchReport {
+        let targets = outdatedOnly ? outdatedGames : games
+        var queued: [String] = []
+        var skippedNoSettings: [String] = []
+        var skippedMissingInput: [String] = []
+        var skippedRunning: [String] = []
+        var skippedAlreadyQueued: [String] = []
+
+        for game in targets {
+            if runningGameIDs.contains(game.id) {
+                skippedRunning.append(game.name)
+                continue
+            }
+            if isRebuilding(game) || isRebuildQueued(game) {
+                skippedAlreadyQueued.append(game.name)
+                continue
+            }
+            switch rebuild(game) {
+            case .queued:
+                queued.append(game.name)
+            case .running:
+                skippedRunning.append(game.name)
+            case .noSavedBuild:
+                skippedNoSettings.append(game.name)
+            case .missingInput:
+                skippedMissingInput.append(game.name)
+            }
+        }
+        return RebuildBatchReport(
+            outdatedOnly: outdatedOnly,
+            queued: queued,
+            skippedNoSettings: skippedNoSettings,
+            skippedMissingInput: skippedMissingInput,
+            skippedRunning: skippedRunning,
+            skippedAlreadyQueued: skippedAlreadyQueued
+        )
     }
 
     public func savedBuild(for game: GameBundle) -> BuildJobConfig? {
@@ -755,6 +848,176 @@ public final class AppState {
     public func applyGlobalCloudSavesToAllGames() {
         for game in games {
             game.preferences.cloudSavesFolder = globalCloudSavesFolder
+        }
+    }
+
+    // MARK: - App Self-Update
+
+    public func checkForUpdates(userInitiated: Bool) {
+        guard !updateStatus.isBusy else {
+            if userInitiated { showingUpdateSheet = true }
+            return
+        }
+        updateTask?.cancel()
+        if userInitiated {
+            updateStatus = .checking
+            showingUpdateSheet = true
+        }
+        let buildNumber = currentAppBuildNumber
+        let versionLabel = currentAppVersion
+        updateTask = Task { [weak self] in
+            do {
+                let (latest, isNewer) = try await AppUpdater.checkLatestRelease(currentBuildNumber: buildNumber)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    if isNewer, let latest {
+                        self.updateStatus = .available(latest)
+                        if userInitiated { self.showingUpdateSheet = true }
+                    } else if userInitiated {
+                        self.updateStatus = .upToDate(currentVersion: versionLabel)
+                    } else {
+                        self.updateStatus = .idle
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    if userInitiated {
+                        self.updateStatus = .failed(error.localizedDescription)
+                    } else if case .checking = self.updateStatus {
+                        self.updateStatus = .idle
+                    }
+                }
+            }
+        }
+    }
+
+    public func installUpdate(_ release: AppReleaseInfo) {
+        guard !updateStatus.isBusy else { return }
+        if isBuildBusy || !runningGameIDs.isEmpty {
+            updateStatus = .failed("Finish or stop running builds and games before installing the update.")
+            showingUpdateSheet = true
+            return
+        }
+
+        updateTask?.cancel()
+        updateStatus = .downloading(release: release, fraction: nil, bytesReceived: 0, totalBytes: release.sizeBytes ?? 0)
+        showingUpdateSheet = true
+
+        let appURL = Bundle.main.bundleURL
+        let replaceCheck = AppUpdater.canReplaceInPlace(appURL: appURL)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-update-\(release.buildNumber)", isDirectory: true)
+
+        updateTask = Task { [weak self] in
+            do {
+                let dmgURL = try await AppUpdater.downloadAndVerifyDMG(
+                    release: release,
+                    destinationDirectory: tempDir
+                ) { [weak self] fraction, received, total in
+                    Task { @MainActor in
+                        guard let self, case .downloading = self.updateStatus else { return }
+                        self.updateStatus = .downloading(
+                            release: release,
+                            fraction: fraction,
+                            bytesReceived: received,
+                            totalBytes: total
+                        )
+                    }
+                }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: dmgURL)
+                    return
+                }
+
+                if !replaceCheck.ok {
+                    let finalDMG = Self.moveDMGToDownloadsIfPossible(dmgURL)
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.updateStatus = .readyToOpenDMG(
+                            release: release,
+                            dmgURL: finalDMG,
+                            reason: replaceCheck.reason ?? "Open the downloaded DMG and drag NxNative.app into Applications."
+                        )
+                        NSWorkspace.shared.open(finalDMG)
+                    }
+                    return
+                }
+
+                await MainActor.run {
+                    self?.updateStatus = .installing(release: release, stage: "Verifying and staging NxNative.app…")
+                }
+
+                let stagedURL = try await Task.detached(priority: .userInitiated) {
+                    try AppUpdater.stageAppFromDMG(
+                        dmgURL: dmgURL,
+                        targetAppURL: appURL,
+                        expectedBuildNumber: release.buildNumber
+                    )
+                }.value
+                try? FileManager.default.removeItem(at: dmgURL)
+
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    return
+                }
+
+                await MainActor.run {
+                    guard let self else {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        return
+                    }
+                    if self.isBuildBusy || !self.runningGameIDs.isEmpty {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        self.updateStatus = .failed("A build or game started while downloading. Stop it and try updating again.")
+                        return
+                    }
+                    self.updateStatus = .installing(release: release, stage: "Relaunching NxNative.app…")
+                    do {
+                        try AppUpdater.launchSwapAndRelaunchHelper(targetAppURL: appURL, stagedAppURL: stagedURL)
+                        NSApp.terminate(nil)
+                    } catch {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        self.updateStatus = .failed("Could not start update helper: \(error.localizedDescription)")
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self?.updateStatus = .available(release)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.updateStatus = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    public func cancelUpdate() {
+        let release = updateStatus.availableRelease
+        updateTask?.cancel()
+        updateTask = nil
+        if let release {
+            updateStatus = .available(release)
+        } else {
+            updateStatus = .idle
+        }
+    }
+
+    private nonisolated static func moveDMGToDownloadsIfPossible(_ dmgURL: URL) -> URL {
+        let fm = FileManager.default
+        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            return dmgURL
+        }
+        let target = downloads.appendingPathComponent(dmgURL.lastPathComponent)
+        do {
+            try? fm.removeItem(at: target)
+            try fm.moveItem(at: dmgURL, to: target)
+            return target
+        } catch {
+            return dmgURL
         }
     }
 }
