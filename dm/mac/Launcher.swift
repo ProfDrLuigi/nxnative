@@ -307,10 +307,21 @@ struct LauncherView: View {
         .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 18)
     }
 
+    @State private var inputTab = false
     private var mainSettings: some View {
         VStack(spacing: 12) {
+            Picker("", selection: $inputTab) {
+                Text("Settings").tag(false)
+                Text("Input").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
+            if inputTab {
+                ControllerProfilePanel(m: m)
+                Box {
+                    ForEach(m.settings.filter { $0.sectionTitle == "Controls" && m.visible($0) }) { SettingLine($0, m).equatable() }
+                }
+            } else {
             Box {
-                ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
+                ForEach(m.settings.filter { $0.basic && m.visible($0) && $0.sectionTitle != "Controls" }) { SettingLine($0, m).equatable() }
                 if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow() }
                 MacDisplayChoice()
                 AccountUserRow(checking: checking)
@@ -324,6 +335,7 @@ struct LauncherView: View {
             }
             Box(inset: false) {
                 AdvancedNavRow(changed: advancedChangedCount, open: openAdvanced)
+            }
             }
             lastLine.padding(.top, 4)
         }
@@ -799,6 +811,102 @@ public func dmMacRecordLaunchKeys() {
 
 // 1: start the game (resolved settings from dm/launcher.json are in the environment), 0: the player quit.
 // showWindow == 0 (DM_LAUNCHER=0 or --no-launcher): resolve and apply saved choices + launcher.json defaults without initializing AppKit or SaveCheck.
+// Shared named input profiles: selected independently for each game, reusable across the Mac apps.
+private enum MacControllerProfiles {
+    static let store = UserDefaults(suiteName: "org.nxnative.controller-profiles") ?? .standard
+    static let key = "profiles.v1"
+    static let selection = "launcher.controllerProfile"
+    static let buttons = ["A","B","X","Y","LS","RS","L","R","ZL","ZR","Plus","Minus","Left","Up","Right","Down"]
+    static func all() -> [String: [String: String]] {
+        store.dictionary(forKey: key) as? [String: [String: String]] ?? [:]
+    }
+    static func selected() -> String { UserDefaults.standard.string(forKey: selection) ?? "Default" }
+    static func map() -> String { UserDefaults.standard.string(forKey: "launcher.DM_PAD_MAP") ?? "" }
+    static func setMap(_ spec: String) {
+        UserDefaults.standard.set(spec, forKey: "launcher.DM_PAD_MAP")
+    }
+    static func capture(_ m: LauncherModel) -> [String: String] {
+        var result = Dictionary(uniqueKeysWithValues: m.settings.filter { $0.sectionTitle == "Controls" && !m.fixed.contains($0.env) }.map { ($0.env, m.values[$0.env] ?? $0.def) })
+        result["DM_PAD_MAP"] = map()
+        return result
+    }
+    static func load(_ name: String, _ m: LauncherModel) {
+        guard !m.ignoreSaved, name != "Default", let profile = all()[name] else { return }
+        for s in m.settings where s.sectionTitle == "Controls" && !m.fixed.contains(s.env) {
+            if let value = profile[s.env], s.accepts(value) { m.values[s.env] = value }
+        }
+        if !m.fixed.contains("DM_PAD_MAP") { setMap(profile["DM_PAD_MAP"] ?? "") }
+    }
+    static func save(_ name: String, _ m: LauncherModel) {
+        guard !m.ignoreSaved, name != "Default" else { return }
+        var profiles = all(); profiles[name] = capture(m); store.set(profiles, forKey: key)
+    }
+}
+private struct ControllerProfilePanel: View {
+    @ObservedObject var m: LauncherModel
+    @AppStorage(MacControllerProfiles.selection) private var selected = "Default"
+    @State private var profiles = MacControllerProfiles.all()
+    @State private var mapSpec = MacControllerProfiles.map()
+    private var names: [String] { ["Default"] + profiles.keys.sorted() }
+    private func select(_ name: String) {
+        selected = name
+        if name == "Default" {
+            for s in m.settings where s.sectionTitle == "Controls" && !m.fixed.contains(s.env) { m.values[s.env] = s.def }
+            if !m.fixed.contains("DM_PAD_MAP") { MacControllerProfiles.setMap("") }
+        } else { MacControllerProfiles.load(name, m) }
+        mapSpec = MacControllerProfiles.map()
+    }
+    private func create() {
+        let alert = NSAlert()
+        alert.messageText = "New controller profile"
+        alert.informativeText = "Choose a name, such as DualSense, Xbox or Switch Pro."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "Controller name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Create"); alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != "Default", profiles[name] == nil else { return }
+        MacControllerProfiles.save(name, m); profiles = MacControllerProfiles.all(); select(name)
+    }
+    private func bindings() -> [String:String] {
+        var result: [String:String] = [:]
+        for token in mapSpec.split(separator: ",") {
+            let pair = token.split(separator: "=", maxSplits: 1).map(String.init)
+            if pair.count == 2 { result[pair[0]] = pair[1] }
+        }
+        return result
+    }
+    private func assign(_ key: String, _ value: String) {
+        var b = bindings(); b[key] = value == key ? nil : value
+        mapSpec = MacControllerProfiles.buttons.compactMap { k in b[k].map { k + "=" + $0 } }.joined(separator: ",")
+        MacControllerProfiles.setMap(mapSpec)
+    }
+    var body: some View {
+        Box {
+            Picker("Controller profile", selection: Binding(get: { names.contains(selected) ? selected : "Default" }, set: { select($0) })) {
+                ForEach(names, id: \.self) { Text($0).tag($0) }
+            }
+            HStack {
+                Button("New Profile…", action: create)
+                Button("Save Profile") { MacControllerProfiles.save(selected, m); profiles = MacControllerProfiles.all() }.disabled(selected == "Default")
+                Button("Delete Profile") {
+                    profiles.removeValue(forKey: selected); MacControllerProfiles.store.set(profiles, forKey: MacControllerProfiles.key); select("Default")
+                }.disabled(selected == "Default")
+            }
+            Text("Profiles are shared by the Mac apps. Select a profile for the controller you are using.").font(.caption).foregroundStyle(.secondary)
+            DisclosureGroup("Controller button mapping") {
+                ForEach(MacControllerProfiles.buttons, id: \.self) { name in
+                    Picker(name, selection: Binding(get: { bindings()[name] ?? name }, set: { assign(name, $0) })) {
+                        ForEach(MacControllerProfiles.buttons + ["none"], id: \.self) { target in Text(target == "none" ? "Unbound" : target).tag(target) }
+                    }.disabled(m.fixed.contains("DM_PAD_MAP"))
+                }
+            }
+        }
+    }
+}
+
 private struct MacDisplayChoice: View {
     @AppStorage("launcher.displayID") private var selected = "auto"
     @State private var screens = NSScreen.screens
@@ -823,18 +931,23 @@ private func applyDisplayChoice() {
 public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
     guard let settings = launcherSettings(), !settings.isEmpty else { return 1 }
     if showWindow == 0 {
-        LauncherModel(settings).apply(persist: false)
+        let model = LauncherModel(settings)
+        MacControllerProfiles.load(MacControllerProfiles.selected(), model)
+        model.apply(persist: false)
         applyDisplayChoice()
         return 1
     }
     if (UserDefaults.standard.object(forKey: "window.show") as? Bool) == false && !NSEvent.modifierFlags.contains(.option) {
         fputs("launcher: settings window off (hold Option at launch to show it)\n", stderr)
         guard SaveCheck.withoutWindow() else { return 0 }
-        LauncherModel(settings).apply(persist: false)
+        let model = LauncherModel(settings)
+        MacControllerProfiles.load(MacControllerProfiles.selected(), model)
+        model.apply(persist: false)
         applyDisplayChoice()
         return 1
     }
     let model = LauncherModel(settings)
+    MacControllerProfiles.load(MacControllerProfiles.selected(), model)
     let app = NSApplication.shared, launcher = Launcher(model)
     app.setActivationPolicy(.regular)
     app.delegate = launcher
@@ -843,6 +956,7 @@ public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
     CATransaction.flush()   // finish's order-out
     app.setActivationPolicy(.prohibited)   // the host is the game's app from here on
     guard launcher.play else { fputs("launcher: quit without starting the game\n", stderr); return 0 }
+    MacControllerProfiles.save(MacControllerProfiles.selected(), model)
     model.apply(persist: true)
     applyDisplayChoice()
     return 1
