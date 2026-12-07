@@ -242,12 +242,23 @@ static int tcols(int t) { static const int c[] = {2, 3, 4, 2, 2, 3, 3, 4, 4}; re
 static int is_samp(int t) { return t >= T_SAMP2D && t < T_OTHER; }
 static int is_intt(int t) { return t >= T_INT && t <= T_BOOL; }
 typedef struct { char name[48]; uint8_t slot, type; } shattr;                         // a vertex input
+// GLSL matrix inputs occupy one consecutive attribute location per column. Keep
+// one reflection row (and one glGetActiveAttrib result) for the whole matrix.
+static int attr_slots(int type) { int cols = tcols(type); return cols ? cols : 1; }
+static uint32_t attr_span(int slot, int width) {
+    return slot >= 0 && width > 0 && slot + width <= 16 ? ((1u << width) - 1) << slot : 0;
+}
 typedef struct { char name[48]; uint16_t off, count, stride; uint8_t type; } shuni;   // a default block member (count 0 = not an array)
 typedef struct { char name[48]; uint16_t slot, count; uint8_t type; int sampler, unit; } shsamp;   // combined sampler, count 0 for scalar, unit -1 for implicit binding
 #define NUBO 72   // uniform buffer binding points, GL 4.5's minimum GL_MAX_UNIFORM_BUFFER_BINDINGS
 typedef struct { char name[48]; uint16_t slot; uint32_t size; int binding; } shblk; // a named uniform block: argument ID, size and GLSL binding (-1 if omitted)
 typedef struct { char name[96]; uint16_t slot, count, stride, mstride; uint32_t off; uint8_t type, row_major; } shbm;   // a named block's member: its block argument ID, offset and reflected layout
 typedef struct { char key[17]; int frag, depth_output, clip, ub_slot, ub_size, arg_slot, nargs, na, nu, nt, nb, nm; shattr *a; shuni *u; shsamp *t; shblk *b; shbm *m; } shinfo;
+static uint32_t shattr_mask(const shinfo *vs) {
+    uint32_t mask = 0;
+    for (int i = 0; i < vs->na; i++) mask |= attr_span(vs->a[i].slot, attr_slots(vs->a[i].type));
+    return mask;
+}
 static shinfo *g_sh; static int g_nsh;
 static int sh_cmp(const void *a, const void *b) { int c = memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); return c ? c : ((const shinfo *)a)->frag - ((const shinfo *)b)->frag; }
 static size_t sh_chomp(char *line) {
@@ -287,7 +298,9 @@ static int sh_read_row(char *line, shinfo *s) {
         if (!strcmp(t, "d:1")) {
             s->depth_output = s->frag;
         } else if (t[0] == 'a' && (unsigned)s->na < (unsigned)na && sscanf(t, "a:%63[^=]=%u:%31s", nm, &a1, ty) == 3 && a1 < 16) {
-            shattr *x = &s->a[s->na++]; strlcpy(x->name, nm, sizeof x->name); x->slot = a1; x->type = tcode(ty);
+            int type = tcode(ty);
+            if (!attr_span((int)a1, attr_slots(type))) { bad = 1; continue; }
+            shattr *x = &s->a[s->na++]; strlcpy(x->name, nm, sizeof x->name); x->slot = a1; x->type = type;
         } else if (!strcmp(t, "c:1") && !s->frag) {
             s->clip = 1;
         } else if (t[0] == 'u' && (unsigned)s->nu < (unsigned)nu && sscanf(t, "u:%63[^=]=%u:%31[^:]:%u:%u", nm, &a1, ty, &a2, &a3) == 5) {
@@ -1323,10 +1336,26 @@ static MTLVertexFormat vfmt_of(const vattr_t *a) {
     return MTLVertexFormatInvalid;
 }
 static int vtype_bytes(GLenum t) { return t == GL_FLOAT || t == GL_INT || t == GL_UNSIGNED_INT ? 4 : t == GL_HALF_FLOAT || t == GL_SHORT || t == GL_UNSIGNED_SHORT ? 2 : 1; }
+// NVIDIA accepts a GL_FLOAT binding with an integer stage input, reading
+// the original 32-bit words as integers. Metal rejects that format mismatch.
+// Match its declared signedness without converting or reallocating the data.
+static MTLVertexFormat vfmt_for_shader(const vattr_t *a, int type) {
+    if (a->type == GL_FLOAT && type >= T_INT && type <= T_UVEC4) {
+        vattr_t raw = *a;
+        raw.type = type <= T_IVEC4 ? GL_INT : GL_UNSIGNED_INT; raw.norm = 0;
+        return vfmt_of(&raw);
+    }
+    return vfmt_of(a);
+}
+static int shattr_type_at(const shinfo *vs, int slot) {
+    for (int i = 0; i < vs->na; i++)
+        if (attr_span(vs->a[i].slot, attr_slots(vs->a[i].type)) >> slot & 1) return vs->a[i].type;
+    return T_OTHER;
+}
 // What a draw's pipeline takes of an attribute (vertex slot s): its format, and its binding's stride and divisor. Stride 0 is a constant fetch (pso_get),
 // which has no divisor, so one pipeline serves either
-static void vkey_set(pkey_t *k, int s, const vattr_t *a, const vbind_t *b) {
-    k->vf[s] = (uint32_t)vfmt_of(a); k->stride[s] = (uint16_t)b->stride; k->div[s] = b->stride ? b->div : 0;
+static void vkey_set(pkey_t *k, int s, const vattr_t *a, const vbind_t *b, int shader_type) {
+    k->vf[s] = (uint32_t)vfmt_for_shader(a, shader_type); k->stride[s] = (uint16_t)b->stride; k->div[s] = b->stride ? b->div : 0;
 }
 static MTLBlendFactor bf_of(GLenum f) {
     switch (f) {
@@ -1361,8 +1390,8 @@ static id<MTLRenderPipelineState> pso_get(prog_t *p, const pkey_t *k) {
         pd.fragmentFunction = !k->dpf && p->no_depth ? p->no_depth : p->fn[1];
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         const shinfo *vs = p->si[0];
-        for (int i = 0; i < vs->na; i++) {
-            int s = vs->a[i].slot;
+        uint32_t attrmask = shattr_mask(vs);
+        for (int s = 0; s < 16; s++) if (attrmask >> s & 1) {
             if (k->vf[s]) {
                 vd.attributes[s].format = (MTLVertexFormat)k->vf[s]; vd.attributes[s].offset = 0; vd.attributes[s].bufferIndex = 30 - s;
                 if (!k->stride[s]) {   // a binding of stride 0: every vertex and instance reads its first element, as a disabled array's value is read
@@ -1683,10 +1712,11 @@ static int draw_setup(void) {
     pkey_t k; memset(&k, 0, sizeof k);
     vao_t *v = cur_vao(); const shinfo *vs = p->si[0];
     id<MTLBuffer> cbuf[16] = {nil}; size_t coff[16] = {0};
-    for (int i = 0; i < vs->na; i++) {
-        int s = vs->a[i].slot; vattr_t *a = &v->a[p->amap[s]]; const vbind_t *vb = vb_of(v, p->amap[s]);
+    uint32_t attrmask = shattr_mask(vs);
+    for (int s = 0; s < 16; s++) if (attrmask >> s & 1) {
+        vattr_t *a = &v->a[p->amap[s]]; const vbind_t *vb = vb_of(v, p->amap[s]);
         if (!a->on) continue;
-        vkey_set(&k, s, a, vb);
+        vkey_set(&k, s, a, vb, shattr_type_at(vs, s));
         if (p == &g_ffp && vb->client && vb->stride > 0 && vb->stride <= UINT16_MAX - 3)
             k.stride[s] = (uint16_t)((vb->stride + 3) & ~3);
         if (!k.vf[s] || (k.stride[s] & 3)) { RED1("vertex attribute %d: type %#x size %d stride %d not mapped", p->amap[s], a->type, a->size, vb->stride); return 0; }
@@ -1726,8 +1756,8 @@ static int draw_setup(void) {
         for (int i = 0; i < NCLIP; i++) mask |= (uint32_t)S.clip[i] << i;
         [e setVertexBytes:&mask length:sizeof mask atIndex:1];   // mask_clip_distances in gl_shaders.py
     }
-    for (int i = 0; i < vs->na; i++) {
-        int s = vs->a[i].slot, gi = p->amap[s]; vattr_t *a = &v->a[gi];
+    for (int s = 0; s < 16; s++) if (attrmask >> s & 1) {
+        int gi = p->amap[s]; vattr_t *a = &v->a[gi];
         if (a->on && cbuf[s]) [e setVertexBuffer:cbuf[s] offset:coff[s] atIndex:30 - s];
         else if (a->on) { const vbind_t *vb = vb_of(v, gi); buf_t *b = vb->buf.obj; b->use = g_serial; [e setVertexBuffer:b->mb offset:vb->off + a->rel atIndex:30 - s]; }
         else [e setVertexBytes:p == &g_ffp ? ff_current(gi) : S.va[gi] length:16 atIndex:30 - s];
@@ -1756,7 +1786,7 @@ static int draw_setup(void) {
             GLOG("   samplers %s", line); }
           // The first three vertices of every active attribute: where a black frame's quads actually are and which part of a texture they read
           { vao_t *va = cur_vao();
-            for (int i = 0; i < vsi->na && i < 8; i++) { int s = vsi->a[i].slot, gi = p->amap[s]; vattr_t *a = &va->a[gi]; const vbind_t *vb = vb_of(va, gi);
+            for (int s = 0, nattr = 0; s < 16 && nattr < 8; s++) if (attrmask >> s & 1) { nattr++; int gi = p->amap[s]; vattr_t *a = &va->a[gi]; const vbind_t *vb = vb_of(va, gi);
               if (!a->on || a->size < 1 || a->size > 4) continue;
               buf_t *b = vb->buf.obj; uint64_t at = vb->off + a->rel;
               const uint8_t *base = b && b->mb ? (const uint8_t *)b->mb.contents + at : vb->client ? (const uint8_t *)(uintptr_t)at : NULL;
@@ -2267,6 +2297,9 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_CONTEXT_PROFILE_MASK: *v = g_ctx_profile; return;
         case GL_CONTEXT_FLAGS: *v = 0; return;
         case GL_MAX_CLIP_DISTANCES: *v = NCLIP; return;
+        case 0x935c: *v = 0x8ca1; return;   // CLIP_ORIGIN: the host implements GL's lower-left convention
+        case 0x935d: *v = 0x935e; return;   // CLIP_DEPTH_MODE: NEGATIVE_ONE_TO_ONE
+        case 0x0b40: v[0] = v[1] = S.lines ? 0x1b01 : 0x1b02; return;   // POLYGON_MODE: front and back
         case 0x91b0: *v = 1; return;   // MAX_SHADER_COMPILER_THREADS_ARB
         case 0x8f9e /* PRIMITIVE_RESTART_INDEX */: *v = (GLint)S.restart_index; return;
         case GL_MAX_TEXTURE_SIZE: case GL_MAX_RENDERBUFFER_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: *v = 16384; return;
@@ -2325,6 +2358,7 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d; return;
         case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da; return;
         case 0x84e0: *v = GL_TEXTURE0 + S.unit; return;   // ACTIVE_TEXTURE
+        case 0x8919: *v = (GLint)S.units[S.unit].samp; return;   // SAMPLER_BINDING on the active unit
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
         case GL_UNPACK_ALIGNMENT: *v = S.unpack_align; return;
         case GL_PACK_ALIGNMENT: *v = S.pack_align; return;
@@ -4233,16 +4267,29 @@ GLB(glLinkProgram, void, GLuint pr) {
         }
         if (u->unit < 0) u->unit = 0;
     }
-    // the game's attribute indices: glBindAttribLocation's for the inputs it names, the input's own number for the others (or the lowest index no binding took)
+    // The game's attribute locations: reserve explicit bindings first, then
+    // place unbound inputs. A matrix takes one location per column, both in
+    // the guest's VAO and in Metal's split stage-in attributes.
     const shinfo *vi = p->si[0]; uint32_t taken = 0;
     for (int s = 0; s < 16; s++) p->amap[s] = (int8_t)s;
-    for (int i = 0; i < vi->na; i++) for (int j = 0; j < p->nbind; j++)
-        if (!strcmp(p->bind[j].name, vi->a[i].name)) { p->amap[vi->a[i].slot] = (int8_t)p->bind[j].index; taken |= 1u << p->bind[j].index; }
-    for (int i = 0; i < vi->na; i++) {
-        int bound = 0; for (int j = 0; j < p->nbind; j++) bound |= !strcmp(p->bind[j].name, vi->a[i].name);
-        if (bound) continue;
-        int g = vi->a[i].slot; for (int n = 0; n < 16 && (taken >> g & 1); n++) g = (g + 1) % 16;
-        p->amap[vi->a[i].slot] = (int8_t)g; taken |= 1u << g;
+    for (int pass = 0; pass < 2; pass++) for (int i = 0; i < vi->na; i++) {
+        const shattr *a = &vi->a[i];
+        int bound = -1, width = attr_slots(a->type);
+        for (int j = 0; j < p->nbind; j++) if (!strcmp(p->bind[j].name, a->name)) bound = p->bind[j].index;
+        if ((pass == 0) != (bound >= 0)) continue;
+        int g = bound >= 0 ? bound : a->slot;
+        uint32_t span = attr_span(g, width);
+        if (bound < 0) {
+            for (int n = 0; n < 16 && (!span || (taken & span)); n++) {
+                g = (g + 1) % 16; span = attr_span(g, width);
+            }
+        }
+        if (!span || (taken & span) || !attr_span(a->slot, width)) {
+            snprintf(p->validation_log, sizeof p->validation_log, "attribute %s: no consecutive locations for %d columns", a->name, width);
+            RED1("program %u: %s", pr, p->validation_log); return;
+        }
+        for (int c = 0; c < width; c++) p->amap[a->slot + c] = (int8_t)(g + c);
+        taken |= span;
     }
     // A GLSL layout(binding=...) defines the linked block's initial binding across stages. Unqualified blocks start at zero.
     p->blk = zalloc((size_t)(p->si[0]->nb + p->si[1]->nb + 1) * sizeof *p->blk);

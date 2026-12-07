@@ -585,6 +585,39 @@ def argument_names(spv):
     instanced = {f'_{pointers[variables[v][0]]}' for v in renamed if variables[v][1] == 2 and names.get(v)}
     return textures, buffers, instanced
 
+def desktop_sampler_indices(t):
+    """Retry old desktop GLSL with non-uniform sampler array access (accepted by NVIDIA).
+
+    Only the compiler's preprocessed text changes: the original source hash and
+    declared sampler array stay intact. Preserve per-fragment resource selection,
+    rather than pretending a varying index is dynamically uniform.
+    """
+    v = re.match(r'^#version[ \t]+(\d+)([^\r\n]*)', t)
+    if not v or re.search(r'\bes\b', v.group(2)) or not 150 <= int(v.group(1)) <= 450:
+        return None
+    declarations = list(re.finditer(r'\buniform\s+(?:[iu]?sampler\w+)\s+(\w+)\s*\[\s*\d+\s*\]', t))
+    names = {m.group(1) for m in declarations}
+    if not names: return None
+    accesses = re.compile(r'\b(?:' + '|'.join(map(re.escape, sorted(names))) + r')\s*\[')
+    edits = []
+    for m in accesses.finditer(t):
+        if any(d.start() <= m.start() < d.end() for d in declarations): continue
+        start, end, depth = m.end(), m.end(), 1
+        while end < len(t) and depth:
+            depth += (t[end] == '[') - (t[end] == ']')
+            end += 1
+        if depth: return None
+        index = t[start:end - 1].strip()
+        if not index or re.fullmatch(r'\d+[uU]?', index) or re.match(r'nonuniformEXT\s*\(', index): continue
+        # A nested access to another sampler array is not a valid integer index.
+        if edits and start < edits[-1][1]: return None
+        edits.append((start, end - 1, f'nonuniformEXT({index})'))
+    if not edits: return None
+    for start, end, expr in reversed(edits):
+        t = t[:start] + expr + t[end:]
+    return '#version 450 core\n#extension GL_EXT_nonuniform_qualifier : require' + t[v.end():]
+
+
 def translate(src, stage, key, tmp):
     """GLSL → MSL; returns (msl path, table fields) or an error string"""
     t = src.decode('latin1'); renamed = {}
@@ -608,7 +641,14 @@ def translate(src, stage, key, tmp):
     if desktop_legacy: pre = legacy_desktop_io(pre, stage)
     fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
-    r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
+    cmd = ['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode and 'variable indexing sampler array' in r.stdout + r.stderr:
+        retry = desktop_sampler_indices(fixed)
+        if retry is not None:
+            fixed = retry
+            open(g, 'w').write(fixed)
+            r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     active = active_default_uniforms(r.stdout)
     if active is None: return 'glslang: could not read active uniform reflection'

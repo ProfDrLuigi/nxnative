@@ -3098,6 +3098,44 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - Shaders are GLSL source compiled at run time with `glShaderSource` / `glCompileShader`. `gl_shaders.py` translates them offline: glslang (`-V -R`: relaxed Vulkan rules gather the loose uniforms into one `gl_DefaultUniformBlock`, whose member offsets the table lists) → SPIR-V → SPIRV-Cross. The host finds each shader by the hash of its text and its stage. Varyings are matched by name, as GL links them: `[[user(locnN)]]` becomes `[[user(<name>)]]`, so a vertex and a fragment shader translated apart still meet. `--fixup-clipspace` maps GL's clip z to Metal's.
 - **Found on:** [Digimon Story Cyber Sleuth: Complete Edition](../../dm/games/010014E00DB56000/README.md): GLSL ES 3.20 source, 1,682 `.shad` files in the MVGL archives (615 distinct) and 37 strings in `main` (post effects, FXAA, shadows, the movie's YUV).
 
+### Desktop GLSL dynamic sampler array indices
+
+- **Symptom:** `glslang: ... 'variable indexing sampler array' : not supported for this version or the enabled extensions` on a desktop GLSL 3.30 fragment stage. Its program links no usable shader and drops draws.
+- **Cause:** Nintendo's NVIDIA GL compiler accepts varying indices into a sampler array; desktop GLSL 3.30's strict rules do not. Treating the index as dynamically uniform would also be incorrect for a flat per-primitive selector.
+- **Fix:** `gl_shaders.py` retries that compiler diagnostic for old desktop GLSL only, after preprocessing the original version. The retry promotes the compiler input to GLSL 4.50 and marks dynamic sampler-array indexes with `nonuniformEXT`. The original stage key and sampler-array reflection are unchanged. Constant indices and declarations stay intact.
+- **Check:** `test_gl_shaders.py` translates a synthetic 32-element sampler bank with a varying index and checks both argument-buffer arrays and unchanged preprocessing version.
+- **Found on:** [Sir Happenlance](../../dm/games/010082101943E000/README.md).
+
+### GL matrix vertex inputs
+
+- **Symptom:** Metal refuses a pipeline with `Vertex attribute model_1(3) is missing from the vertex descriptor`, although the vertex stage's table declares its matrix at location 2.
+- **Cause:** SPIRV-Cross splits matrix vertex inputs into consecutive stage-in columns. The GL table correctly reflects one matrix variable, but the host built vertex descriptors and bound buffers only for its first location.
+- **Fix:** The GL host expands the occupied attribute-location span for each matrix when linking, creating a pipeline, and binding vertex buffers. Explicit and automatic locations reserve contiguous slots; the original name, base location and matrix type remain a single active-attribute reflection entry. A span that cannot fit is rejected rather than indexing outside the VAO.
+- **Check:** `t_gl_imports` verifies a four-column matrix, explicit rebinding, relocation of a scalar, reflection and rejection of a span above the sixteen GL locations.
+- **Found on:** [Sir Happenlance](../../dm/games/010082101943E000/README.md).
+
+### GL integer vertex inputs bound as float words
+
+- **Symptom:** Metal refuses a pipeline with `Vertex attribute ... of type int cannot be read using MTLAttributeFormatFloat`.
+- **Cause:** A guest binds a 32-bit integer-index field through `glVertexAttribPointer(..., GL_FLOAT, ...)` even though the shader declares an integer input. NVIDIA's driver accepts this combination. The stored words carry integer indices (not numerical float values); treating them as floats and converting numerically loses the indices.
+- **Fix:** In this otherwise mismatched case, select the signed or unsigned 32-bit integer Metal vertex format from the declared shader input type, retaining component count, buffer, byte offset, stride and divisor. Regular floating-point attributes and correctly typed integer bindings remain unchanged.
+- **Check:** `t_gl_imports` verifies signed, unsigned, vector, float and matrix format selection. An observed game trace confirmed that consecutive selector words encode small integers directly.
+- **Found on:** [Sir Happenlance](../../dm/games/010082101943E000/README.md).
+
+### OpenGL sampler binding, polygon mode and clip origin queries
+
+- **Symptom:** `glGetIntegerv(0x8919)`, `glGetIntegerv(0xb40)` and `glGetIntegerv(0x935c)` are unimplemented, followed by `glPolygonMode(0)` while restoring renderer state.
+- **Fix:** Return the sampler bound to the active texture unit, both front and back polygon modes, and the host's default lower-left clip origin and negative-one-to-one depth mode. This does not add non-default clip-control support.
+- **Check:** `t_gl_imports` reads distinct texture units and both polygon modes, and verifies the clip defaults.
+- **Found on:** [Sir Happenlance](../../dm/games/010082101943E000/README.md).
+
+### Partial offline GL translation can still require capture
+
+- **Symptom:** A black window with advancing frames reports only a few translated GLSL stages, many `shader ... is not in the library` lines and no draws. RomFS `.vert`/`.frag` files give false confidence that capture is unnecessary.
+- **Cause:** The packaged text may be a fragment the engine prefixes with a version and compile-time defines. Even a fragment which translates on its own has a different source hash from what GL receives.
+- **Bring-up:** Collect the complete runtime stages with `DM_GL_CAPTURE`, and register their stage hashes in the game's `gl_capture.tsv`. The build script then captures them using the game's runtime sources, even when some offline sources translate. Verify the actual runtime keys, not merely the number of libraries translated. Keep uncaptured variants explicitly unverified.
+- **Found on:** [Sir Happenlance](../../dm/games/010082101943E000/README.md).
+
 ### GLSL source files named `.glsl`
 
 - **Symptom:** every draw is skipped: `[RED] … shader <key> (<n> bytes of GLSL) is not in the library (DM_GL_CAPTURE collects it)`, `program <n>: a shader is missing from the library, its draws are skipped`, `draw with no usable program`, and frame records of `draws 0`. The NSP script translated only `main`'s strings and planned no capture, since those count as the game's GLSL.

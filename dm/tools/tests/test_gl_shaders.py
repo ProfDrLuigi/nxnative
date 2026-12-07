@@ -39,6 +39,16 @@ class Fixups(unittest.TestCase):
         self.assertIn('in vec4 dm_Color;', f); self.assertIn('out vec4 dm_FragColor;', f)
         self.assertIn('dm_FragColor = tex2D', f); self.assertIn('gl_FragCoord . xy', f); self.assertIn('gl_FragDepth = 0.5', f)
 
+    def test_desktop_sampler_index_retry(self):
+        t = ('#version 330\nuniform sampler2D bank[32];\n'
+             'void main() { vec4 c = texture(bank[3], uv) + texture(bank[indices[i]], uv); }\n')
+        r = gl_shaders.desktop_sampler_indices(t)
+        self.assertIsNotNone(r)
+        self.assertIn('uniform sampler2D bank[32];', r)
+        self.assertIn('bank[3]', r)
+        self.assertIn('bank[nonuniformEXT(indices[i])]', r)
+        self.assertIsNone(gl_shaders.desktop_sampler_indices(t.replace('330', '310 es')))
+
     def test_sampler_as_a_name(self):
         f = gl_shaders.fixups(FRAG, 'frag')
         self.assertIn('sampler2D dm_sampler', f); self.assertIn('texture( dm_sampler', f)
@@ -171,6 +181,21 @@ class Translate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = gl_shaders.translate(src, 'frag', '3' * 16, tmp)
             self.assertIsInstance(result, tuple, result)
+
+    def test_desktop_dynamic_sampler_array(self):
+        # Non-uniform per-primitive selection must preserve the original texture
+        # and sampler array slots, and preprocessing must see GLSL 330.
+        src = (b'#version 330\n#if __VERSION__ != 330\n#error wrong source version\n#endif\n'
+               b'uniform sampler2D bank[32];\nflat in int index;\nin vec2 uv;\n'
+               b'out vec4 color;\nvoid main() { color = texture(bank[index], uv, -0.5); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', 'e' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('t:bank=0:32:sampler2D:-1:32', result[1])
+            self.assertIn('r:0:64', result[1])
+            msl = Path(result[0]).read_text()
+            self.assertRegex(msl, r'array<texture2d<float>,\s*32>')
+            self.assertRegex(msl, r'array<sampler,\s*32>')
 
     def test_sampler_buffer_uses_metal_texture_buffer(self):
         src = (b'#version 330\nuniform samplerBuffer lookup;\n'

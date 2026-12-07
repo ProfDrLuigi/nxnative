@@ -156,7 +156,7 @@ static void test_literal_stride_fetch(void) {
     for (unsigned c = 0; c < sizeof cases / sizeof *cases; c++) {
         bind_vb(2, b, cases[c].off, cases[c].stride); vb_div(2, (GLuint)cases[c].div);
         pkey_t k; memset(&k, 0, sizeof k);
-        vkey_set(&k, 0, attr(0), vb_of(cur_vao(), 0));
+        vkey_set(&k, 0, attr(0), vb_of(cur_vao(), 0), T_VEC4);
         assert(k.stride[0] == cases[c].stride && k.div[0] == (cases[c].stride ? cases[c].div : 0));   // a constant fetch has no divisor, so one pipeline serves both
         k.cpf[0] = MTLPixelFormatRGBA8Unorm; k.mask[0] = 15;
         id<MTLRenderPipelineState> pso = pso_get(&p, &k);
@@ -442,7 +442,12 @@ static void test_doom3(void) {
 
     // Sync queries, wireframe and its polygon offset enable
     void *sy = h_glFenceSync(0x9117, 0); assert(h_glIsSync(sy) && !h_glIsSync(NULL)); h_glDeleteSync(sy);
+    GLint polygon[2] = {0, 0}, clip = 0;
+    h_glGetIntegerv(0x0b40, polygon); assert(polygon[0] == 0x1b02 && polygon[1] == 0x1b02);
+    h_glGetIntegerv(0x935c, &clip); assert(clip == 0x8ca1);
+    h_glGetIntegerv(0x935d, &clip); assert(clip == 0x935e);
     h_glPolygonMode(GL_FRONT_AND_BACK, 0x1b01); assert(S.lines); h_glEnable(0x2a02); assert(S.poffset_line);
+    h_glGetIntegerv(0x0b40, polygon); assert(polygon[0] == 0x1b01 && polygon[1] == 0x1b01);
     h_glPolygonMode(GL_FRONT_AND_BACK, 0x1b02); h_glDisable(0x2a02); assert(!S.lines && !S.poffset_line);
 }
 
@@ -538,6 +543,13 @@ static void test_sampler_objects(int gpu) {
     // the texture's own parameters read level 0; the sampler bound to its unit (a mipmap filter, a bias of 1) level 1; unbound, level 0 again
     if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
     h_glBindSampler(2, s[0]); assert(S.units[2].samp == s[0] && !S.units[0].samp);
+    GLint active_sampler = -1;
+    GLuint previous_unit = S.unit;
+    h_glActiveTexture(GL_TEXTURE0 + 2);
+    h_glGetIntegerv(0x8919, &active_sampler); assert(active_sampler == (GLint)s[0]);
+    h_glActiveTexture(GL_TEXTURE0);
+    h_glGetIntegerv(0x8919, &active_sampler); assert(active_sampler == 0);
+    h_glActiveTexture(GL_TEXTURE0 + previous_unit);
     if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == green);
     if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[0].samp)) == red);   // another unit keeps the texture's own
     h_glBindSampler(2, 0); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
@@ -1484,6 +1496,39 @@ static void test_active_attributes(void) {
     h_glGetProgramiv(pr, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &value); assert(value == 0);
     h_glDeleteProgram(pr); h_glDeleteShader(vs);
     puts("GL attribute reflection: count, maximum length, enumeration, truncation and errors: OK");
+}
+
+static void test_matrix_attributes(void) {
+    char row[] = "cccccccccccccccc\tvert\tr:-1:0 a:position=0:vec2 a:matrix=2:mat4 a:factor=6:float\ttest";
+    shinfo vi = {0};
+    assert(sh_read_row(row, &vi));
+    assert(vi.na == 3 && shattr_mask(&vi) == 0x7d);
+    // An integer input fed by GL_FLOAT keeps the four bytes of each component.
+    vattr_t raw = {.size = 1, .type = GL_FLOAT};
+    assert(vfmt_for_shader(&raw, T_INT) == MTLVertexFormatInt);
+    assert(vfmt_for_shader(&raw, T_UINT) == MTLVertexFormatUInt);
+    assert(vfmt_for_shader(&raw, T_FLOAT) == MTLVertexFormatFloat);
+    raw.size = 4;
+    assert(vfmt_for_shader(&raw, T_IVEC4) == MTLVertexFormatInt4);
+    assert(vfmt_for_shader(&raw, T_MAT4) == MTLVertexFormatFloat4);
+    char bad[] = "dddddddddddddddd\tvert\tr:-1:0 a:matrix=14:mat4\ttest";
+    shinfo rejected = {0}; assert(!sh_read_row(bad, &rejected));
+    GLuint pr = h_glCreateProgram(), vs = h_glCreateShader(GL_VERTEX_SHADER);
+    shader_of(vs)->si = &vi; shader_of(vs)->fn = (id)[NSObject new];
+    h_glAttachShader(pr, vs); h_glBindAttribLocation(pr, 6, "matrix"); h_glLinkProgram(pr);
+    GLint linked = 0, count = 0;
+    h_glGetProgramiv(pr, GL_LINK_STATUS, &linked); assert(linked);
+    h_glGetProgramiv(pr, GL_ACTIVE_ATTRIBUTES, &count); assert(count == 3);
+    assert(h_glGetAttribLocation(pr, "matrix") == 6);
+    assert(h_glGetAttribLocation(pr, "factor") == 10);
+    for (int c = 0; c < 4; c++) assert(prog_of(pr)->amap[2 + c] == 6 + c);
+    GLenum type = 0; GLsizei len = 0; GLint size = 0; char name[32];
+    h_glGetActiveAttrib(pr, 1, sizeof name, &len, &size, &type, name);
+    assert(type == GL_FLOAT_MAT4 && size == 1 && !strcmp(name, "matrix"));
+    h_glBindAttribLocation(pr, 14, "matrix"); h_glLinkProgram(pr);
+    assert(!prog_of(pr)->linked);
+    h_glDeleteProgram(pr); h_glDeleteShader(vs);
+    puts("GL matrix attribute reflection and consecutive column locations: OK");
 }
 
 static void test_uniform_block_reflection(void) {
@@ -3264,6 +3309,7 @@ int main(int argc, char **argv) {
     if (!cpu) { test_shared_contexts(); test_nvn_interop(); }
     test_program_validation();
     test_active_attributes();
+    test_matrix_attributes();
     test_uniform_block_reflection();
     test_fate_calls();
     test_fixed_function(!cpu);
