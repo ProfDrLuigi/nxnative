@@ -923,12 +923,7 @@ private func applyDisplayChoice() {
 }
 @_cdecl("dm_mac_launcher")
 public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
-    guard let allSettings = launcherSettings(), !allSettings.isEmpty else { return 1 }
-    // The community launcher keeps prewarm management out of its settings UI.
-    let hidden = Set(["DM_PSO_PREBUILD", "DM_PSO_WARM_MAX"])
-    let settings = allSettings.filter { !hidden.contains($0.env) }
-    setenv("DM_PSO_PREBUILD", "0", 0)
-    setenv("DM_PSO_WARM_MAX", "3000", 0)
+    guard let settings = launcherSettings(), !settings.isEmpty else { return 1 }
     setenv("DM_PREWARM_UPLOAD", "0", 0)
     setenv("DM_PREWARM_UPLOAD_URL", "", 0)
     if showWindow == 0 {
