@@ -60,3 +60,13 @@ DM_PSO_WARM_MAX	choice	0=No limit,3000=3000,6000=6000,12000=12000,20000=20000,30
 DM_NVN_ENC_THREAD	toggle	-	1	gfxapi:nvn	Performance	Encode thread
 DM_FPS_HOLD	toggle	on/off	DM_GAME_FPS_HOLD	DM_GAME_FPS_TARGET!=0	Performance	Hold frames when late
 DM_METAL_HUD	toggle	-	0	always	Performance	Performance HUD
+DM_RUMBLE_HOLD	range	0:1000:10	0	platform:mac	Controls	Rumble minimum duration (ms)	Hold short controller effects for at least this long. 0 keeps the game's duration.	needs=DM_RUMBLE=1
+DM_RUMBLE_CURVE	range	0.2:1:0.05	1	platform:mac	Controls	Rumble response	Lower values strengthen quiet controller effects. 100 % keeps the original response.	needs=DM_RUMBLE=1
+DM_RUMBLE_SHARPNESS	choice	-1=Game's own,0.2=Soft,0.5=Balanced,1=Sharp	-1	platform:mac	Controls	Rumble sharpness	Applies to controller haptics. Game's own follows the game's vibration frequencies.	needs=DM_RUMBLE=1
+DM_PAD_STICK_DZ	range	0:0.5:0.01	0	platform:mac	Controls	Dead zone	How far a stick moves before the game sees it.	level=basic
+DM_PAD_STICK_SENS	range	0.25:3:0.05	1	platform:mac	Controls	Sensitivity	Above 1, a smaller tilt reaches full speed.	level=basic
+DM_STICK_MOTION	toggle	-	0	platform:mac	Controls	Right stick as motion	Use the right stick for motion controls. Turn off to restore camera control. Also available with Command-Shift-G in the game.
+DM_AUDIO_MUTE	toggle	-	0	platform:mac	Game	Mute audio
+DM_PAD_MERGE	toggle	-	0	platform:mac	Controls	Merge controllers
+DM_HOME_QUIT	toggle	-	1	platform:mac	Controls	Home button quits
+DM_SCREEN_MATCH	choice	auto=Automatic,0=Off,1=Fixed refresh	auto	platform:mac	Performance	Match display refresh rate

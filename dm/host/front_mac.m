@@ -2288,6 +2288,17 @@ void front_run(void (*guest)(void)) {
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
         [win center];
+        const char *display = getenv("DM_MAC_DISPLAY");
+        if (display && *display) {
+            unsigned long chosen = strtoul(display, NULL, 10);
+            for (NSScreen *screen in NSScreen.screens) {
+                if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != chosen) continue;
+                NSRect f = screen.visibleFrame, w = win.frame;
+                [win setFrameOrigin:NSMakePoint(NSMidX(f) - w.size.width/2, NSMidY(f) - w.size.height/2)];
+                LOG("front end: selected display %s", screen.localizedName.UTF8String);
+                break;
+            }
+        }
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);

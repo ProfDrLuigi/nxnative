@@ -60,7 +60,7 @@ def mac_min():
 # -fmetal-math-mode=relaxed: as the iOS libraries (dm/ios/tools/ios_metal.py). The translated shaders write Maxwell's NaN and infinity behaviour as explicit selects and multiplies by an infinity
 # constant; the default fast mode lets the GPU compiler assume neither exists and folds them away (Godzilla: Destroy All Monsters Melee Remastered's tonemap pass drew black)
 # -mmacosx-version-min: the deployment target, above
-def mac_metal(): return ['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', f'-mmacosx-version-min={mac_min()}', '-fpreserve-invariance', '-fwrapv', '-fmetal-math-mode=relaxed']
+def mac_metal(): return ['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', '-std=metal4.0', f'-mmacosx-version-min={mac_min()}', '-fpreserve-invariance', '-fwrapv', '-fmetal-math-mode=relaxed']
 def __getattr__(name) -> Any:   # MAC_MIN, MAC_MIN_FLAG and MAC_METAL as the module's constants (PEP 562), each read from min_os.mk when used
     if name == 'MAC_MIN': return mac_min()
     if name == 'MAC_MIN_FLAG': return f'-mmacosx-version-min={mac_min()}'

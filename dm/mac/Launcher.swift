@@ -283,13 +283,14 @@ struct LauncherView: View {
                         .lineLimit(1)
                         .transition(.opacity)
                     } else {
-                        Text(([Self.publisher] + ["Ver. \(info("CFBundleShortVersionString") ?? "1.0")"]).compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
+                        Text(([Self.publisher] + ["Ver. \(info("DMGameVersion") ?? info("CFBundleShortVersionString") ?? "1.0")"]).compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
                             .lineLimit(1)
                             .transition(.opacity)
                     }
                 }
                 .font(.callout)
                 .padding(.top, 3)
+                Text("App bundle version "+(info("CFBundleShortVersionString") ?? "1.0.0")).font(.caption).foregroundStyle(.secondary)
                 Button { start() } label: {
                     Label("Play", systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).padding(.horizontal, 30)
                 }
@@ -311,6 +312,7 @@ struct LauncherView: View {
             Box {
                 ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
                 if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow() }
+                MacDisplayChoice()
                 AccountUserRow(checking: checking)
                 CloudSavesRow()
             }
@@ -797,17 +799,39 @@ public func dmMacRecordLaunchKeys() {
 
 // 1: start the game (resolved settings from dm/launcher.json are in the environment), 0: the player quit.
 // showWindow == 0 (DM_LAUNCHER=0 or --no-launcher): resolve and apply saved choices + launcher.json defaults without initializing AppKit or SaveCheck.
+private struct MacDisplayChoice: View {
+    @AppStorage("launcher.displayID") private var selected = "auto"
+    @State private var screens = NSScreen.screens
+    private func id(_ s: NSScreen) -> String { (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.stringValue ?? "auto" }
+    var body: some View {
+        Picker("Display", selection: $selected) {
+            Text("Automatic (main display)").tag("auto")
+            ForEach(screens, id: \.self) { screen in
+                Text(screen.localizedName + " · " + String(Int(screen.frame.width)) + "×" + String(Int(screen.frame.height))).tag(id(screen))
+            }
+            if selected != "auto" && !screens.contains(where: { id($0) == selected }) { Text("Disconnected display (automatic fallback)").tag(selected) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in screens = NSScreen.screens }
+    }
+}
+private func applyDisplayChoice() {
+    if getenv("DM_MAC_DISPLAY") == nil, let selected = UserDefaults.standard.string(forKey: "launcher.displayID"), selected != "auto" {
+        setenv("DM_MAC_DISPLAY", selected, 1)
+    }
+}
 @_cdecl("dm_mac_launcher")
 public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
     guard let settings = launcherSettings(), !settings.isEmpty else { return 1 }
     if showWindow == 0 {
         LauncherModel(settings).apply(persist: false)
+        applyDisplayChoice()
         return 1
     }
     if (UserDefaults.standard.object(forKey: "window.show") as? Bool) == false && !NSEvent.modifierFlags.contains(.option) {
         fputs("launcher: settings window off (hold Option at launch to show it)\n", stderr)
         guard SaveCheck.withoutWindow() else { return 0 }
         LauncherModel(settings).apply(persist: false)
+        applyDisplayChoice()
         return 1
     }
     let model = LauncherModel(settings)
@@ -820,6 +844,7 @@ public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
     app.setActivationPolicy(.prohibited)   // the host is the game's app from here on
     guard launcher.play else { fputs("launcher: quit without starting the game\n", stderr); return 0 }
     model.apply(persist: true)
+    applyDisplayChoice()
     return 1
 }
 

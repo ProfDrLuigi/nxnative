@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as td:
         lib = b''
         if ver:
             ml = os.path.join(td, name + '.metallib')
-            cmd = ['xcrun', '-sdk', a.sdk, 'metal'] + ([f'-m{"ios" if a.sdk == "iphoneos" else "macosx"}-version-min={a.min}'] if a.min else []) + ['-o', ml, src]
+            cmd = ['xcrun', '-sdk', a.sdk, 'metal'] + (['-std=metal4.0'] if a.sdk == 'macosx' else []) + ([f'-m{"ios" if a.sdk == "iphoneos" else "macosx"}-version-min={a.min}'] if a.min else []) + ['-o', ml, src]
             r = subprocess.run(cmd)
             if r.returncode: sys.exit(f'host_msl.py: {src} does not compile ({" ".join(cmd)})')
             lib = open(ml, 'rb').read()

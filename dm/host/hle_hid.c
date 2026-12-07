@@ -634,7 +634,10 @@ static void rec_start(void) {
 // Each stick held inside the circle of radius DM_STICK_MAX, as Horizon's hid reports it: a Switch stick's calibrated value never leaves that
 // circle, while a Mac or iPhone controller's axes each reach ±1 on their own, so a diagonal read up to about 1.15 of full tilt (a DualSense
 // through GameController). A game that takes the magnitude as at most full tilt got more than it could; the direction is kept
+#include "stick_shape.h"
 static void stick_circle(int32_t a[4]) {
+    stick_shape shape; stick_shape_parse(&shape, getenv("DM_PAD_STICK_DZ"), getenv("DM_PAD_STICK_SENS"));
+    stick_shape_axes(&shape, a);
     for (int i = 0; i < 4; i += 2) {
         double m = hypot((double)a[i], (double)a[i + 1]);
         if (m > DM_STICK_MAX) { a[i] = (int32_t)lrint(a[i] * DM_STICK_MAX / m); a[i + 1] = (int32_t)lrint(a[i + 1] * DM_STICK_MAX / m); }
